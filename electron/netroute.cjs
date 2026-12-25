@@ -1,8 +1,9 @@
 'use strict';
-// Where a database connection goes: straight to the server, or through an HTTP / SOCKS5 proxy.
+// Where a database connection goes: straight to the server, through an SSH tunnel, or through an HTTP / SOCKS5 proxy.
 // Drivers only know host + port, so a proxied connection gets a local tunnel on 127.0.0.1 that forwards
 // through the proxy; TLS still checks the real server name.
 const { normalize, resolveProxy, openTunnel, describe } = require('./proxy.cjs');
+const { openSsh } = require('./ssh.cjs');
 
 /** Proxy settings for one connection: its own choice, or the app setting. */
 function proxySettingsFor(conn, appProxy) {
@@ -27,6 +28,18 @@ function mongoFirstHost(uri) {
 async function routeConnection(cfg, appProxy, lookup, defaultPort) {
   const direct = { cfg, via: null, close: async () => {}, error: (e) => e };
   if (cfg.type === 'sqlite') return direct;
+  if (cfg.sshOn) { // the server is reached from the SSH host, so the proxy setting does not apply
+    if (cfg.type === 'mongo' && cfg.uri) throw new Error('An SSH tunnel needs a host and port. Clear the MongoDB connection string and fill in those fields.');
+    const host = cfg.host || '127.0.0.1';
+    const port = +cfg.port || defaultPort;
+    const t = await openSsh({ host: cfg.sshHost, port: cfg.sshPort, user: cfg.sshUser, key: cfg.sshKey }, { host, port });
+    return {
+      cfg: { ...cfg, host, port, tunnel: { host: '127.0.0.1', port: t.port } },
+      via: `SSH ${cfg.sshUser ? cfg.sshUser + '@' : ''}${cfg.sshHost}`,
+      close: () => t.close(), onDown: t.onDown,
+      error: (e) => t.lastError || e,
+    };
+  }
   const settings = proxySettingsFor(cfg, appProxy);
   if (settings.mode === 'none') return direct;
 

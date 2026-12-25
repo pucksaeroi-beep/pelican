@@ -4,6 +4,7 @@
 const vm = require('vm');
 const { MongoClient, ObjectId, Decimal128, Long, Int32, Double, UUID, BSON } = require('mongodb');
 const { cell } = require('./base.cjs');
+const { parallel } = require('./catalog.cjs');
 
 const { EJSON } = BSON;
 const READ_OPS = new Set(['find', 'findOne', 'aggregate', 'countDocuments', 'estimatedDocumentCount', 'distinct', 'listCollections', 'indexes', 'stats']);
@@ -33,6 +34,8 @@ class MongoDriver {
     return { version: this.version };
   }
   async close() { await this.client?.close().catch(() => {}); this.client = null; }
+  /** Refuse writes on a connection opened read-only. */
+  guard(text, schema) { if (this.cfg.readOnly && this.inspect(text, schema).writes) throw new Error('This connection is read-only.'); }
   defaultDb() { return this.cfg.database || (this.cfg.uri && new URL(this.cfg.uri.replace(/^mongodb(\+srv)?:/, 'http:')).pathname.slice(1)) || 'test'; }
 
   async databases() { return [null]; }
@@ -45,22 +48,34 @@ class MongoDriver {
     } catch { return [this.defaultDb()]; }
   }
   async objects(db, schema) {
-    const list = await this.client.db(schema).listCollections({}, { nameOnly: false }).toArray();
-    const out = [];
-    for (const c of list.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (c.name.startsWith('system.')) continue;
-      let rows = null;
-      if (c.type !== 'view') rows = await this.client.db(schema).collection(c.name).estimatedDocumentCount().catch(() => null);
-      out.push({ name: c.name, kind: c.type === 'view' ? 'view' : 'table', sub: c.type === 'view' ? 'view' : 'collection', rows, size: null });
-    }
-    return out;
+    const list = (await this.client.db(schema).listCollections({}, { nameOnly: false }).toArray()).filter((c) => !c.name.startsWith('system.')).sort((a, b) => a.name.localeCompare(b.name));
+    // one count per collection: ask for several at once instead of one after another
+    return parallel(list, 12, async (c) => ({
+      name: c.name, kind: c.type === 'view' ? 'view' : 'table', sub: c.type === 'view' ? 'view' : 'collection', size: null,
+      rows: c.type === 'view' ? null : await this.client.db(schema).collection(c.name).estimatedDocumentCount().catch(() => null),
+    }));
   }
   async columns(db, schema, coll) {
-    const docs = await this.client.db(schema).collection(coll).find({}).limit(200).toArray();
-    const types = new Map([['_id', new Set()]]);
-    for (const d of docs) for (const [k, v] of Object.entries(d)) { if (!types.has(k)) types.set(k, new Set()); types.get(k).add(typeOf(v)); }
-    return [...types].map(([name, t]) => ({ name, type: [...t].join(' | ') || 'objectId', nullable: name !== '_id', pk: name === '_id', default: null, comment: null }));
+    const c = this.client.db(schema).collection(coll);
+    let types;
+    try {
+      // the server lists field names and types of 200 documents; the documents themselves stay there
+      const rows = await c.aggregate([{ $limit: 200 }, { $project: { kv: { $objectToArray: '$$ROOT' } } }, { $unwind: { path: '$kv', includeArrayIndex: 'i' } },
+        { $group: { _id: '$kv.k', types: { $addToSet: { $type: '$kv.v' } }, i: { $min: '$i' }, n: { $sum: 1 } } }, { $sort: { i: 1, n: -1 } }]).toArray();
+      types = new Map([['_id', []], ...rows.map((r) => [r._id, r.types.map((t) => MONGO_TYPES[t] || t)])]);
+    } catch { // very old servers
+      types = new Map([['_id', []]]);
+      for (const d of await c.find({}).limit(200).toArray()) for (const [k, v] of Object.entries(d)) { const t = typeOf(v); if (!types.has(k)) types.set(k, [t]); else if (!types.get(k).includes(t)) types.get(k).push(t); }
+    }
+    return [...types].map(([name, t]) => ({ name, type: [...new Set(t)].join(' | ') || 'objectId', nullable: name !== '_id', pk: name === '_id', default: null, comment: null }));
   }
+  /** Which collection the documents of a find() came from: they can be edited when _id came along. */
+  async describeSource(db, columns, { schema, sql } = {}) {
+    const { value } = this.parse(sql, schema);
+    const whole = value && value.op === 'find' && !value.args[1] && !value.mods.project;
+    return columns.map((c) => (whole ? { schema, table: value.coll, column: c.name, kind: 'table' } : null));
+  }
+
   async indexes(db, schema, coll) {
     const list = await this.client.db(schema).collection(coll).indexes();
     return list.map((ix) => ({ name: ix.name, unique: !!ix.unique || ix.name === '_id_', primary: ix.name === '_id_', columns: Object.entries(ix.key).map(([k, v]) => `${k}: ${v}`).join(', '), def: JSON.stringify(ix.key) }));
@@ -161,6 +176,7 @@ class MongoDriver {
 
   async query(db, text, params, { maxRows = 1000, readOnly = false, schema } = {}) {
     schema = schema || this.defaultDb();
+    this.guard(text, schema);
     const { calls, value } = this.parse(text, schema);
     if (readOnly) {
       const { writes } = this.inspect(text, schema);
@@ -258,13 +274,46 @@ class MongoDriver {
       return `${name}.updateOne(${j(o.filter)}, ${j(o.update)});`;
     }).join('\n');
   }
-  async *stream(db, coll, batch = 1000, schema) {
-    const cur = this.client.db(schema).collection(coll).find({}, { batchSize: batch });
-    let buf = [];
+  async *stream(db, coll, batch = 1000, schema, { filter = {}, sort } = {}) {
+    const cur = this.client.db(schema).collection(coll).find(filter, { batchSize: batch, ...(sort && Object.keys(sort).length ? { sort } : {}) });
+    yield* chunks(cur, batch);
+  }
+  /** Stream the result of a find() or aggregate() typed in the editor. */
+  async *streamText(text, schema, batch = 1000) {
+    schema = schema || this.defaultDb();
+    const { writes } = this.inspect(text, schema);
+    const { value } = this.parse(text, schema);
+    if (writes || !value || !['find', 'aggregate'].includes(value.op)) throw new Error('Only find() and aggregate() results can be exported.');
+    const coll = this.client.db(schema).collection(value.coll);
+    const m = value.mods;
+    let cur = value.op === 'find' ? coll.find(value.args[0] || {}, value.args[1] ? { projection: value.args[1] } : {}) : coll.aggregate(value.args[0] || [], value.args[1] || {});
+    if (m.sort) cur = cur.sort(m.sort);
+    if (m.skip) cur = cur.skip(m.skip);
+    if (m.limit) cur = cur.limit(m.limit);
+    if (m.project) cur = cur.project(m.project);
+    yield* chunks(cur, batch);
+  }
+
+  // ---------- what the server is doing ----------
+  async activity() {
+    const r = await this.client.db('admin').command({ currentOp: 1, active: true });
+    return r.inprog.filter((o) => o.op !== 'none' && !o.command?.currentOp && !/^(conn|WT|TTL|Checkpoint|ReplBatch|Oplog|NoopWriter|waitForMajority|Rstl|abort)/i.test(o.desc && !o.connectionId ? o.desc : '')).map((o) => ({
+      id: o.opid, user: o.effectiveUsers?.[0]?.user || '', db: String(o.ns || '').split('.')[0] || null, app: o.appName || '', client: o.client || '', state: 'active',
+      wait: o.waitingForLock ? 'waiting for a lock' : null, blocked_by: [], tx_secs: null, secs: (o.microsecs_running || 0) / 1e6,
+      query: `${o.ns || ''} ${o.op}${o.command ? ' ' + EJSON.stringify(o.command, { relaxed: true }).slice(0, 4000) : ''}`, own: o.appName === 'Pelican',
+    }));
+  }
+  async kill(id) { await this.client.db('admin').command({ killOp: 1, op: typeof id === 'string' && /^\d+$/.test(id) ? +id : id }); }
+}
+async function* chunks(cur, batch) {
+  let buf = [];
+  try {
     for await (const d of cur) { buf.push(d); if (buf.length >= batch) { yield { docs: buf }; buf = []; } }
     if (buf.length) yield { docs: buf };
-  }
+  } finally { await cur.close().catch(() => {}); }
 }
+// $type names → the ones the driver-side check uses
+const MONGO_TYPES = { int: 'number', double: 'number', bool: 'boolean', decimal: 'decimal128', binData: 'binary', regex: 'object', timestamp: 'timestamp' };
 
 /** A value typed in the grid, given the field's old value (relaxed EJSON) so numbers stay numbers, dates stay dates. */
 function mongoValue(text, orig) {

@@ -1,17 +1,21 @@
 'use strict';
 const { app, BrowserWindow, ipcMain, protocol, net, session, dialog, shell, Menu, nativeTheme, clipboard } = require('electron');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { execFile } = require('child_process');
 const { pathToFileURL } = require('url');
 const { Store, ResultCache } = require('./store.cjs');
 const { TYPES, makeDriver, detectLocal, parseUrl } = require('./drivers/index.cjs');
-const { routeConnection } = require('./netroute.cjs');
 const { normalize: normalizeProxy, parseProxy } = require('./proxy.cjs');
 const { buildSelect, buildCount, buildDistinct, buildDistinctWrapped, wrapQuery, buildEdits, editsText } = require('./drivers/sqlbuild.cjs');
-const { runTransfer } = require('./transfer.cjs');
-const { statementKind, codeWords } = require('./lib/sqltext.cjs');
-const { runDump, toolsStatus } = require('./dump.cjs');
-const { McpServer } = require('./mcp.cjs');
+const { statementKind, cacheable, firstWord } = require('./lib/sqltext.cjs');
+// loaded when first used, so they don't slow the launch down
+const load = (f) => { let m; return () => (m ||= f()); };
+const M = {
+  dump: load(() => require('./dump.cjs')), transfer: load(() => require('./transfer.cjs')), exporter: load(() => require('./export.cjs')), importer: load(() => require('./import.cjs')),
+  compare: load(() => require('./compare.cjs')), route: load(() => require('./netroute.cjs')), mcp: load(() => require('./mcp.cjs')), agent: load(() => require('./agent.cjs')),
+};
 
 process.removeAllListeners('warning'); // node:sqlite's "experimental" notice
 app.setName('Pelican');
@@ -20,11 +24,11 @@ if (process.env.PELICAN_USER_DATA) app.setPath('userData', process.env.PELICAN_U
 const DEV_URL = process.env.VITE_DEV_SERVER_URL;
 const DIST = path.join(__dirname, '..', 'dist');
 
-protocol.registerSchemesAsPrivileged([{ scheme: 'pelican', privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
+protocol.registerSchemesAsPrivileged([{ scheme: 'pelican', privileges: { standard: true, secure: true, supportFetchAPI: true, codeCache: true } }]);
 
 let store;
 const cache = new ResultCache();
-const meta = new Map(); // metadata cache: key → value
+const meta = new Map(); // metadata cache: key → promise of the value
 let win = null;
 
 // ---------------- connections ----------------
@@ -48,6 +52,7 @@ async function open(id) {
       const info = await l.driver.connect().catch((e) => { throw l.route.error(e); });
       l.version = info.version;
       l.ready = true;
+      l.route.onDown?.((e) => { if (live.get(id) === l) { closeConn(id); notify('conn:state', { id, state: 'error', error: e.message }); } }); // the SSH tunnel dropped
       notify('conn:state', { id, state: 'connected', version: l.version, via: l.route.via });
       return l;
     } catch (e) {
@@ -62,25 +67,36 @@ async function open(id) {
 }
 /** Direct, or through the connection's / the app's proxy (see netroute.cjs). */
 function routeTo(cfg) {
-  return routeConnection(cfg, store.config.settings.proxy, (u) => session.defaultSession.resolveProxy(u), TYPES[cfg.type]?.port);
+  return M.route().routeConnection(cfg, store.config.settings.proxy, (u) => session.defaultSession.resolveProxy(u), TYPES[cfg.type]?.port);
 }
 async function closeConn(id) {
   const l = live.get(id);
   live.delete(id);
-  for (const k of [...meta.keys()]) if (k.startsWith(id + '\u0000')) meta.delete(k);
+  forgetMeta(id);
   cache.invalidate(id);
   if (l) { await l.driver?.close().catch(() => {}); await l.route?.close(); }
   notify('conn:state', { id, state: 'closed' });
 }
 function notify(ch, payload) { if (win && !win.isDestroyed()) win.webContents.send(ch, payload); }
 
+/** Catalog answers are kept per connection. Views that ask for the same thing at the same time share one query. */
 async function cachedMeta(id, parts, refresh, fn) {
   const key = [id, ...parts].join('\u0000');
   if (!refresh && meta.has(key)) return meta.get(key);
-  const v = await fn((await open(id)).driver);
-  meta.set(key, v);
-  return v;
+  const p = open(id).then((l) => fn(l.driver));
+  meta.set(key, p);
+  p.catch(() => { if (meta.get(key) === p) meta.delete(key); });
+  return p;
 }
+function forgetMeta(id, part = '') { const pre = `${id}\u0000${part}`; for (const k of [...meta.keys()]) if (k.startsWith(pre)) meta.delete(k); }
+/** Something was changed on this connection: cached reads are stale, and after DDL the catalog is too. */
+function changed(id, sql, dialect) {
+  cache.invalidate(id);
+  const ddl = dialect === 'mongo' || ['create', 'drop', 'alter', 'rename', 'truncate', 'comment'].includes(firstWord(sql || '', dialect)) || /\binto\b/i.test(sql || '');
+  forgetMeta(id, ddl ? '' : 'objects');
+  return ddl;
+}
+const dialectOf = (id) => live.get(id)?.driver?.dialect;
 const ttl = () => (store.config.settings.cacheTtlMin > 0 ? store.config.settings.cacheTtlMin * 60000 : 0);
 const useCache = (refresh) => store.config.settings.cache && !refresh;
 
@@ -90,21 +106,25 @@ function logHistory(h) {
   notify('history:add', e);
 }
 
-// ---------------- MCP ----------------
+// ---------------- AI: MCP server for other apps, and the agent panel ----------------
 let mcp;
-const activity = [];
+let agent;
+/** Log what an AI did, and tell the window when it changed something. */
+function aiLog(h) {
+  logHistory({ ...h, type: h.agent ? 'agent' : 'mcp', result: h.ok ? 'ok' : h.error });
+  if (h.write && h.ok) notify('data:changed', { id: h.connId, ddl: changed(h.connId, h.sql, dialectOf(h.connId)) });
+}
+function aiActivity(e) {
+  const a = store.addActivity(e);
+  notify('mcp:activity', a);
+  if (!e.ok) logHistory({ connId: store.connections.find((c) => c.name === e.connection)?.id, sql: e.sql || e.tool, type: e.agent ? 'agent' : 'mcp', result: e.error, ms: e.ms });
+}
 async function startMcp() {
   if (mcp?.running) await mcp.stop();
-  mcp = new McpServer({
+  if (!store.config.mcp.enabled) return;
+  mcp = new (M.mcp().McpServer)({
     config: () => ({ mcp: store.config.mcp, connections: store.connections }),
-    open,
-    log: (h) => logHistory({ ...h, type: 'mcp', result: h.ok ? 'ok' : h.error }),
-    activity: (e) => {
-      activity.push(e);
-      if (activity.length > 500) activity.shift();
-      notify('mcp:activity', e);
-      if (!e.ok) logHistory({ connId: store.connections.find((c) => c.name === e.connection)?.id, sql: e.sql || e.tool, type: 'mcp', result: e.error, ms: e.ms });
-    },
+    open, log: aiLog, activity: aiActivity,
     confirm: async ({ connection, sql }) => {
       if (win?.isMinimized()) win.restore();
       win?.show();
@@ -116,13 +136,36 @@ async function startMcp() {
       return r.response === 0;
     },
   });
-  if (store.config.mcp.enabled) {
-    try { await mcp.start(); } catch (e) { store.config.mcp.enabled = false; store.saveConfig(); notify('mcp:error', e.code === 'EADDRINUSE' ? `Port ${store.config.mcp.port} is in use. Pick another port.` : e.message); }
-  }
+  try { await mcp.start(); } catch (e) { store.config.mcp.enabled = false; store.saveConfig(); notify('mcp:error', e.code === 'EADDRINUSE' ? `Port ${store.config.mcp.port} is in use. Pick another port.` : e.message); }
+}
+
+// The PATH a Terminal has, so `claude` is found the same way (apps opened from Finder get a much shorter one).
+const loginPath = load(() => new Promise((resolve) => {
+  execFile(process.env.SHELL || '/bin/zsh', ['-ilc', 'printf "__P__%s__P__" "$PATH"'], { timeout: 6000 }, (_e, out) => resolve(/__P__(.*)__P__/.exec(out || '')?.[1] || process.env.PATH));
+}));
+const uiWait = new Map(); // questions the agent has for the window (what is open, open this tab…)
+function askWindow(q) {
+  return new Promise((resolve, reject) => {
+    const id = Math.random().toString(36).slice(2);
+    const t = setTimeout(() => { uiWait.delete(id); reject(new Error('Pelican’s window did not answer.')); }, 15000);
+    uiWait.set(id, (r) => { clearTimeout(t); uiWait.delete(id); if (r.error) reject(new Error(r.error)); else resolve(r.value); });
+    notify('agent:ui', { id, ...q });
+  });
+}
+async function getAgent() {
+  if (agent) return agent;
+  const PATH = await loginPath();
+  agent ||= new (M.agent().Agent)({
+    dir: path.join(app.getPath('userData'), 'agent'), home: os.homedir(), path: () => PATH, settings: () => store.config.settings.agent,
+    connections: () => store.connections, policies: () => store.config.mcp.policies,
+    setAccess: (id, level) => { store.config.mcp.policies[id] = { ...(store.config.mcp.policies[id] || {}), agent: level }; store.saveConfig(); notify('mcp:changed', mcpState()); },
+    open, log: aiLog, activity: aiActivity, emit: (e) => notify('agent:event', e), ui: askWindow,
+  });
+  return agent;
 }
 function mcpState() {
   const m = store.config.mcp;
-  return { ...m, running: !!mcp?.running, url: `http://127.0.0.1:${m.port}/mcp` };
+  return { ...m, running: !!mcp?.running && m.enabled, url: `http://127.0.0.1:${m.port}/mcp` };
 }
 
 // ---------------- data helpers ----------------
@@ -178,8 +221,10 @@ async function runQuery(o) {
     sql = w.sql; params = w.params;
   }
   const kind = d.dialect === 'mongo' ? (d.inspect(o.sql, o.schema || d.defaultDb()).writes ? 'write' : 'read') : statementKind(sql, d.dialect);
+  if (kind === 'write' && l.cfg.readOnly && !/^(set|begin|start|commit|rollback|end|savepoint|release|reset|use|pragma)$/.test(firstWord(sql, d.dialect))) throw new Error('This connection is opened read-only (Edit connection to change it).');
+  const keep = kind === 'read' && cacheable(sql, d.dialect);
   const key = cache.key(['query', o.connId, o.db, o.schema, sql, params, maxRows]);
-  if (kind === 'read' && useCache(o.refresh)) {
+  if (keep && useCache(o.refresh)) {
     const hit = cache.get(key, ttl());
     if (hit) return { ...hit.value, cached: { at: hit.at } };
   }
@@ -194,13 +239,24 @@ async function runQuery(o) {
   const ms = Math.round(performance.now() - t0);
   logHistory({ connId: o.connId, sql: o.sql, type: 'user', result: 'ok', rows: result.affected ?? result.rows.length, ms, db: o.db, schema: o.schema });
   const value = { result, ms, sql };
-  if (kind === 'read' && s.cache) cache.set(key, o.connId, value);
-  if (kind === 'write') {
-    cache.invalidate(o.connId); // a change makes every cached read of this connection stale
-    const w = d.dialect === 'mongo' ? '' : codeWords(o.sql, d.dialect)[0];
-    if (['create', 'drop', 'alter', 'rename', 'truncate'].includes(w) || d.dialect === 'mongo') for (const k of [...meta.keys()]) if (k.startsWith(o.connId + '\u0000')) meta.delete(k);
-  }
-  return { ...value, cached: null, kind };
+  if (keep && s.cache) cache.set(key, o.connId, value);
+  return { ...value, cached: null, kind, ddl: kind === 'write' ? changed(o.connId, o.sql, d.dialect) : undefined };
+}
+
+/** What to export: the open connection plus, for MongoDB, the filter and sort as documents. */
+async function exportJob(o) {
+  const l = await open(o.connId);
+  const d = l.driver;
+  if (d.dialect !== 'mongo' || o.sql) return { l, o };
+  return { l, o: { ...o, filterDoc: filterDocMongo(d, o.where, o.filters), sortDoc: Object.fromEntries((o.order || []).map((s) => [s.col, s.dir === 'desc' ? -1 : 1])) } };
+}
+/** One long job of a kind at a time, with progress events and a way to stop it. */
+const jobs = new Map();
+async function job(name, busy, fn) {
+  if (jobs.has(name)) throw new Error(busy);
+  const ac = new AbortController();
+  jobs.set(name, ac);
+  try { return await fn(ac.signal, (e) => notify(`${name}:progress`, e)); } finally { jobs.delete(name); }
 }
 
 // ---------------- IPC ----------------
@@ -213,7 +269,7 @@ function registerIpc() {
   handle('app:state', () => ({
     connections: store.connections, settings: store.config.settings, mcp: mcpState(), types: Object.fromEntries(Object.entries(TYPES).map(([k, v]) => [k, { label: v.label, port: v.port, user: v.user, database: v.database }])),
     live: [...live].filter(([, l]) => l.ready).map(([id, l]) => ({ id, version: l.version })), version: app.getVersion(), layout: store.config.layout || {},
-    scripts: store.loadScripts(), activity, home: app.getPath('home'), downloads: store.config.lastDumpDir || app.getPath('downloads'),
+    scripts: store.loadScripts(), tabs: store.config.settings.restoreTabs === false ? null : store.loadTabs(), home: app.getPath('home'), downloads: store.config.lastDumpDir || app.getPath('downloads'),
   }));
   handle('settings:set', (patch) => {
     if ('proxy' in patch) {
@@ -227,11 +283,14 @@ function registerIpc() {
     store.saveConfig();
     return store.config.settings;
   });
+  handle('agent:settings', (patch) => { Object.assign(store.config.settings.agent, patch); store.saveConfig(); return store.config.settings; });
   handle('layout:set', (patch) => { store.config.layout = { ...(store.config.layout || {}), ...patch }; store.saveConfig(); });
 
   handle('conn:save', async (c) => {
     if (c.proxyMode === 'custom') parseProxy(c.proxyUrl);
     if (!['none', 'custom'].includes(c.proxyMode)) { delete c.proxyMode; delete c.proxyUrl; }
+    if (!c.sshOn) for (const k of ['sshOn', 'sshHost', 'sshPort', 'sshUser', 'sshKey']) delete c[k];
+    else if (!c.sshHost) throw new Error('Enter the SSH host, or turn the SSH tunnel off.');
     const saved = store.upsertConnection(c);
     if (live.has(saved.id)) await closeConn(saved.id);
     return saved;
@@ -262,10 +321,13 @@ function registerIpc() {
   handle('meta:objects', (id, db, schema, refresh) => cachedMeta(id, ['objects', db, schema], refresh, (d) => d.objects(db, schema)));
   handle('meta:columns', (id, db, schema, table, refresh) => cachedMeta(id, ['columns', db, schema, table], refresh, (d) => d.columns(db, schema, table)));
   handle('meta:table', (id, db, schema, table, refresh) => cachedMeta(id, ['table', db, schema, table], refresh, async (d) => {
-    const [columns, indexes, fks, ddl, partitions] = await Promise.all([d.columns(db, schema, table), d.indexes(db, schema, table).catch(() => []), d.foreignKeys(db, schema, table).catch(() => []), d.ddl(db, schema, table).catch((e) => `-- ${e.message}`), d.partitions ? d.partitions(db, schema, table).catch(() => null) : null]);
-    return { columns, indexes, fks, ddl, partitions };
+    const [columns, indexes, fks, ddl, relations] = await Promise.all([d.columns(db, schema, table), d.indexes(db, schema, table).catch(() => []), d.foreignKeys(db, schema, table).catch(() => []), d.ddl(db, schema, table).catch((e) => `-- ${e.message}`), d.relations ? d.relations(db, schema, table).catch(() => []) : []]);
+    return { columns, indexes, fks, ddl, incoming: relations.filter((k) => k.ref_schema === schema && k.ref_table === table) };
   }));
   handle('meta:partitions', (id, db, schema, table, refresh) => cachedMeta(id, ['partitions', db, schema, table], refresh, (d) => (d.partitions ? d.partitions(db, schema, table) : null)));
+  handle('meta:allColumns', (id, db, schema, refresh) => cachedMeta(id, ['allcols', db, schema], refresh, (d) => (d.allColumns ? d.allColumns(db, schema) : {})));
+  handle('meta:relations', (id, db, schema, table, refresh) => cachedMeta(id, ['rels', db, schema, table], refresh, (d) => (d.relations ? d.relations(db, schema, table) : [])));
+  handle('meta:sizes', (id, db, schema) => cachedMeta(id, ['sizes', db, schema], false, (d) => (d.sizes ? d.sizes(db, schema) : {})));
   handle('meta:info', (id) => { const l = live.get(id); return l?.driver ? { version: l.version, dialect: l.driver.dialect, via: l.route?.via || null } : null; });
 
   handle('data:table', (o) => tableData(o));
@@ -283,7 +345,22 @@ function registerIpc() {
     const r = await d.query(o.db, q.sql, q.params, { maxRows: 300, schema: o.sql ? o.schema : undefined });
     return r.rows.map(([v, n]) => ({ v, n: +n }));
   });
-  handle('data:query', (o) => runQuery(o));
+  // errors come back as a value, because the position and hint would be lost on the way
+  handle('data:query', (o) => runQuery(o).catch((e) => ({ error: { message: e.message, position: +e.position || null, detail: e.detail || null, hint: e.hint || null } })));
+  // Can the rows of this query result be edited? Yes when they come from one table and its key columns are all there.
+  handle('data:source', async (o) => {
+    const d = (await open(o.connId)).driver;
+    if (!d.describeSource) return null;
+    const src = await d.describeSource(o.db, o.columns, { schema: o.schema, sql: o.sql });
+    const from = [...new Set(src.filter(Boolean).map((s) => `${s.schema}\u0000${s.table}`))];
+    if (from.length !== 1) return { why: from.length ? 'These rows come from more than one table.' : 'These rows do not come straight from a table.' };
+    const { schema, table, kind } = src.find(Boolean);
+    if (kind === 'view') return { why: 'These rows come from a view.' };
+    if (/\b(group\s+by|distinct|union|intersect|except)\b/i.test(o.sql)) return { why: 'Rows of a query with GROUP BY, DISTINCT or UNION cannot be edited.' };
+    const names = src.map((s) => s?.column || null);
+    if (names.some((n, i) => n && names.indexOf(n) !== i)) return { why: 'The same column appears more than once.' };
+    return { schema, table, columns: names };
+  });
   handle('data:explain', async (o) => {
     const d = (await open(o.connId)).driver;
     const t0 = performance.now();
@@ -309,7 +386,7 @@ function registerIpc() {
       throw e;
     } finally { cache.invalidate(o.connId); }
     logHistory({ connId: o.connId, sql: text, type: 'user', result: 'ok', rows: o.changes.length, ms: Math.round(performance.now() - t0), db: o.db, schema: o.schema });
-    for (const k of [...meta.keys()]) if (k.startsWith(o.connId + '\u0000objects')) meta.delete(k); // row counts
+    forgetMeta(o.connId, 'objects'); // row counts
     return { saved: o.changes.length };
   });
   handle('data:cancel', async (connId, runId) => { const l = live.get(connId); if (l?.driver) await l.driver.cancel?.(runId); });
@@ -317,14 +394,20 @@ function registerIpc() {
   handle('cache:clear', (connId) => { cache.invalidate(connId); return cache.stats(); });
   handle('cache:stats', () => cache.stats());
 
-  handle('history:list', () => store.history.slice(-2000));
+  handle('history:list', () => store.history);
   handle('history:clear', () => store.clearHistory());
 
+  handle('saved:list', () => store.saved);
+  handle('saved:save', (q) => store.saveQuery(q));
+  handle('saved:delete', (id) => store.deleteQuery(id));
+
+  handle('tabs:save', (t) => store.saveTabs(t));
+  handle('scripts:text', (id) => store.scriptText(id));
   handle('scripts:save', (s) => store.saveScript(s));
   handle('scripts:tabs', (list) => store.saveScriptTabs(list));
   handle('scripts:delete', (id) => store.deleteScript(id));
 
-  handle('dump:tools', () => toolsStatus());
+  handle('dump:tools', () => M.dump().toolsStatus());
   handle('dump:pickOut', async (name) => {
     const r = await dialog.showSaveDialog(win, { title: 'Save dump', defaultPath: path.join(store.config.lastDumpDir || app.getPath('downloads'), name) });
     if (r.canceled) return null;
@@ -332,32 +415,78 @@ function registerIpc() {
     store.saveConfig();
     return r.filePath;
   });
-  let dumpAbort = null;
-  handle('dump:run', async (o) => {
-    if (dumpAbort) throw new Error('A dump is already running.');
+  handle('dump:run', (o) => job('dump', 'A dump is already running.', async (signal, progress) => {
     const l = await open(o.connId);
-    dumpAbort = new AbortController();
-    try {
-      return await runDump({ cfg: l.route?.cfg || l.cfg, driver: l.driver }, o, (evt) => notify('dump:progress', evt), dumpAbort.signal);
-    } finally { dumpAbort = null; }
-  });
-  handle('dump:cancel', () => dumpAbort?.abort());
+    return M.dump().runDump({ cfg: l.route?.cfg || l.cfg, driver: l.driver }, o, progress, signal);
+  }));
+  handle('dump:cancel', () => jobs.get('dump')?.abort());
 
-  let transferAbort = null;
-  handle('transfer:run', async (o) => {
-    if (transferAbort) throw new Error('A transfer is already running.');
+  handle('transfer:run', (o) => job('transfer', 'A transfer is already running.', async (signal, progress) => {
     const [s, t] = [await open(o.from), await open(o.to)];
     if (t.cfg.readOnly) throw new Error(`“${t.cfg.name}” is opened read-only.`);
-    transferAbort = new AbortController();
     try {
-      return await runTransfer({ src: { id: o.from, ...s }, dst: { id: o.to, ...t }, o, progress: (e) => notify('transfer:progress', e), signal: transferAbort.signal });
-    } finally {
-      transferAbort = null;
-      cache.invalidate(o.to);
-      for (const k of [...meta.keys()]) if (k.startsWith(o.to + '\u0000')) meta.delete(k);
-    }
+      return await M.transfer().runTransfer({ src: { id: o.from, ...s }, dst: { id: o.to, ...t }, o, progress, signal });
+    } finally { cache.invalidate(o.to); forgetMeta(o.to); }
+  }));
+  handle('transfer:cancel', () => jobs.get('transfer')?.abort());
+
+  handle('export:pick', async (name) => {
+    const ext = path.extname(name).slice(1);
+    const r = await dialog.showSaveDialog(win, { title: 'Export to', defaultPath: path.join(store.config.lastDumpDir || app.getPath('downloads'), name), filters: ext ? [{ name: ext.toUpperCase(), extensions: [ext] }] : [] });
+    if (r.canceled) return null;
+    store.config.lastDumpDir = path.dirname(r.filePath);
+    store.saveConfig();
+    return r.filePath;
   });
-  handle('transfer:cancel', () => transferAbort?.abort());
+  handle('export:run', (o) => job('export', 'An export is already running.', async (signal, progress) => {
+    const j = await exportJob(o);
+    return M.exporter().runExport({ driver: j.l.driver }, j.o, progress, signal);
+  }));
+  handle('export:cancel', () => jobs.get('export')?.abort());
+
+  handle('import:pick', async () => {
+    const r = await dialog.showOpenDialog(win, { title: 'Import a file', properties: ['openFile'], filters: [{ name: 'Data files', extensions: ['csv', 'tsv', 'txt', 'json', 'jsonl', 'ndjson', 'xlsx', 'gz'] }, { name: 'All files', extensions: ['*'] }] });
+    return r.canceled ? null : r.filePaths[0];
+  });
+  handle('import:preview', (file, opts) => M.importer().preview(file, opts));
+  handle('import:run', (o) => job('import', 'An import is already running.', async (signal, progress) => {
+    const l = await open(o.connId);
+    if (l.cfg.readOnly) throw new Error('This connection is opened read-only (Edit connection to change it).');
+    const r = await M.importer().runImport({ driver: l.driver }, o, progress, signal);
+    cache.invalidate(o.connId); forgetMeta(o.connId);
+    logHistory({ connId: o.connId, sql: `-- import ${path.basename(o.file)} → ${o.target.schema ? o.target.schema + '.' : ''}${o.target.table}`, type: 'user', result: 'ok', rows: r.rows, ms: r.ms, db: o.target.db, schema: o.target.schema });
+    return r;
+  }));
+  handle('import:cancel', () => jobs.get('import')?.abort());
+  handle('import:type', (type, connType) => M.importer().targetType(type, { postgres: 'pg' }[connType] || connType));
+
+  handle('server:activity', async (id, db) => {
+    const d = (await open(id)).driver;
+    if (!d.activity) throw new Error(d.dialect === 'sqlite' ? 'SQLite is a file: there is no server with sessions.' : 'Not available for this database.');
+    return d.activity(db);
+  });
+  handle('server:kill', async (id, session, o) => {
+    const l = await open(id);
+    await l.driver.kill(session, o);
+    logHistory({ connId: id, sql: `-- ${o?.end ? 'end session' : 'cancel query of session'} ${session}`, type: 'user', result: 'ok' });
+  });
+
+  handle('compare:run', (o) => job('compare', 'A comparison is already running.', async (signal, progress) => {
+    const [a, b] = await Promise.all([open(o.a.connId), open(o.b.connId)]);
+    return M.compare().compareSchemas({ driver: a.driver, db: o.a.db, schema: o.a.schema }, { driver: b.driver, db: o.b.db, schema: o.b.schema }, progress);
+  }));
+  handle('compare:script', (result, names) => M.compare().script(result, names));
+
+  // ---------- agent ----------
+  handle('agent:status', async () => ({ cli: (await getAgent()).bin(), settings: store.config.settings.agent }));
+  handle('agent:list', async () => (await getAgent()).list());
+  handle('agent:load', async (id) => (await getAgent()).load(id));
+  handle('agent:remove', async (id) => (await getAgent()).remove(id));
+  handle('agent:warm', async (id) => (await getAgent()).warm(id));
+  handle('agent:send', async (id, text, context) => (await getAgent()).send(id, text, context));
+  handle('agent:stop', async (id) => (await getAgent()).stop(id));
+  handle('agent:answer', async (askId, decision) => (await getAgent()).answer(askId, decision));
+  handle('agent:uiReply', (id, r) => { uiWait.get(id)?.(r); });
 
   handle('mcp:state', () => mcpState());
   handle('mcp:set', async (patch) => {
@@ -371,7 +500,7 @@ function registerIpc() {
     if (restart) await startMcp();
     return mcpState();
   });
-  handle('mcp:activity', () => activity);
+  handle('mcp:activity', () => store.activityLog.list().slice(-200));
 
   handle('file:save', async ({ name, content, filters }) => {
     const r = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('downloads'), name), filters });
@@ -382,6 +511,13 @@ function registerIpc() {
   handle('shell:reveal', (p) => shell.showItemInFolder(p));
   handle('shell:open', (url) => { if (/^https?:/.test(url)) shell.openExternal(url); });
   handle('clipboard:write', (t) => clipboard.writeText(String(t)));
+  handle('clipboard:png', (dataUrl) => clipboard.writeImage(require('electron').nativeImage.createFromDataURL(dataUrl)));
+  handle('file:binary', async ({ name, data }) => {
+    const r = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('downloads'), name) });
+    if (r.canceled) return null;
+    fs.writeFileSync(r.filePath, Buffer.from(data));
+    return r.filePath;
+  });
 }
 
 // ---------------- window ----------------
@@ -435,18 +571,21 @@ function buildMenu() {
     { label: 'Pelican', submenu: [
       { role: 'about' }, { type: 'separator' },
       { label: 'Settings…', accelerator: 'Cmd+,', click: () => send('settings') },
-      { label: 'AI Access (MCP)…', accelerator: 'Cmd+Shift+M', click: () => send('mcp') },
+      { label: 'AI Access…', accelerator: 'Cmd+Shift+M', click: () => send('mcp') },
       { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },
     { label: 'File', submenu: [
       { label: 'New Connection…', accelerator: 'Cmd+N', click: () => send('new-connection') },
       { label: 'New SQL Editor', accelerator: 'Cmd+T', click: () => send('new-editor') },
+      { label: 'Open Quickly…', accelerator: 'Cmd+P', click: () => send('palette') },
       { type: 'separator' },
+      { label: 'Import File…', accelerator: 'Cmd+Shift+I', click: () => send('import') },
+      { label: 'Export Rows…', accelerator: 'Cmd+Shift+X', click: () => send('export') },
       { label: 'Dump…', accelerator: 'Cmd+Shift+D', click: () => send('dump') },
       { label: 'Transfer to Another Database…', accelerator: 'Cmd+Shift+T', click: () => send('transfer') },
       { type: 'separator' },
-      { label: 'Save Changes', accelerator: 'Cmd+S', click: () => send('save') },
+      { label: 'Save', accelerator: 'Cmd+S', click: () => send('save') },
       { label: 'Close Tab', accelerator: 'Cmd+W', click: () => send('close-tab') }] },
-    { label: 'Edit', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }, { type: 'separator' }, { label: 'Find…', accelerator: 'Cmd+F', click: () => send('find') }] },
+    { label: 'Edit', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }, { type: 'separator' }, { label: 'Find…', accelerator: 'Cmd+F', click: () => send('find') }, { label: 'Filter Rows (WHERE)', accelerator: 'Cmd+Shift+F', click: () => send('filter') }] },
     { label: 'Query', submenu: [
       { label: 'Run Statement', accelerator: 'Cmd+Enter', click: () => send('run') },
       { label: 'Run Script', accelerator: 'Cmd+Shift+Enter', click: () => send('run-script') },
@@ -454,9 +593,17 @@ function buildMenu() {
       { label: 'Explain Analyze', accelerator: 'Cmd+Shift+E', click: () => send('explain-analyze') },
       { label: 'Cancel', accelerator: 'Cmd+.', click: () => send('cancel') },
       { type: 'separator' },
+      { label: 'Format SQL', accelerator: 'Shift+Alt+F', click: () => send('format') },
+      { label: 'Ask the Agent About This', accelerator: 'Cmd+I', click: () => send('ask-agent') },
+      { type: 'separator' },
       { label: 'Refresh (skip cache)', accelerator: 'Cmd+R', click: () => send('refresh') },
       { label: 'Use Cached Results', type: 'checkbox', checked: !!store.config.settings.cache, click: (m) => send('cache', m.checked) }] },
+    { label: 'Tools', submenu: [
+      { label: 'ER Diagram', click: () => send('diagram') },
+      { label: 'Compare Schemas…', click: () => send('compare') },
+      { label: 'Server Activity', click: () => send('activity') }] },
     { label: 'View', submenu: [
+      { label: 'Agent', accelerator: 'Cmd+Shift+A', click: () => send('agent') },
       { label: 'Toggle Sidebar', accelerator: 'Cmd+B', click: () => send('toggle-sidebar') },
       { label: 'Query Manager', accelerator: 'Cmd+J', click: () => send('toggle-history') },
       { type: 'separator' },
@@ -486,4 +633,4 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
 });
 app.on('window-all-closed', () => app.quit());
-app.on('will-quit', () => { mcp?.stop(); for (const l of live.values()) { l.driver?.close().catch(() => {}); l.route?.close(); } });
+app.on('will-quit', () => { store?.flush(); mcp?.stop(); agent?.closeAll(); for (const l of live.values()) { l.driver?.close().catch(() => {}); l.route?.close(); } });

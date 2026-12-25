@@ -4,7 +4,7 @@
 
 # Pelican
 
-**A fast, modern database client for macOS — with real dumps, and a permissioned MCP server for AI.**
+**A fast, modern database client for macOS — with an AI agent that asks first, real dumps, and a permissioned MCP server.**
 
 PostgreSQL · MySQL / MariaDB · SQLite · MongoDB · IBM Db2
 
@@ -18,11 +18,11 @@ PostgreSQL · MySQL / MariaDB · SQLite · MongoDB · IBM Db2
 
 <sub>No build needed · free · <a href="#%EF%B8%8F-download">first-launch steps</a> · <a href="https://github.com/pucksaeroi-beep/pelican/releases">all releases</a></sub>
 
-[Download](#%EF%B8%8F-download) · [Features](#-features) · [Dumps](#-dumps) · [Transfer](#-transfer) · [AI access (MCP)](#-ai-access-mcp) · [Proxy](#-proxy--no-proxy) · [Shortcuts](#%EF%B8%8F-keyboard-shortcuts) · [Install from source](#-install-from-source) · [ภาษาไทย](#-ภาษาไทย)
+[Download](#%EF%B8%8F-download) · [Features](#-features) · [Agent](#-agent) · [Dumps](#-dumps) · [Transfer](#-transfer) · [AI access (MCP)](#-ai-access-mcp) · [Proxy](#-proxy--no-proxy) · [Shortcuts](#%EF%B8%8F-keyboard-shortcuts) · [Install from source](#-install-from-source) · [ภาษาไทย](#-ภาษาไทย)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png" />
-  <img src="docs/screenshots/hero.png" alt="Pelican — a table with a WHERE filter, a column filter and the Query Manager" width="100%" />
+  <img src="docs/screenshots/hero.png" alt="Pelican — a table of orders next to the agent, which charted revenue per month" width="100%" />
 </picture>
 
 </div>
@@ -38,18 +38,24 @@ PostgreSQL · MySQL / MariaDB · SQLite · MongoDB · IBM Db2
 
 ## Why Pelican?
 
-DBeaver can do almost anything, but most days you use a handful of features through a dated UI, and you can't hand a database to an AI assistant without handing over everything. Pelican keeps the features you reach for every day, makes them quick, and adds the two things DBeaver doesn't have:
+DBeaver can do almost anything, but most days you use a handful of features through a dated UI, and you can't hand a database to an AI assistant without handing over everything. Pelican keeps the features you reach for every day, makes them quick, and adds what is missing:
 
+- ✨ **An agent that knows your schema.** Ask in plain words. It finds the tables, writes and runs the SQL, and draws charts. It asks before it changes anything.
 - 🗄 **Dumps that just work.** A whole database, some schemas, or a few tables. Dump structure, data, or both, from a right-click.
 - 🔁 **Transfer into your own database.** Copy a table, a schema or a whole database from a shared server into PostgreSQL, MySQL or SQLite on your Mac, across engines.
 - 🤖 **An MCP server with a permission panel.** For each connection you choose: hidden, read-only, or read & write. You can also share only some schemas or tables.
 - ⚡ **Cached results by default.** Reopening a table, paging back or re-running a read shows the rows already fetched. One click or ⌘R fetches fresh rows.
+- 🏎 **Quick with big schemas.** A sidebar with 3,000 tables opens in under 0.1 s, and a 200-column table scrolls smoothly, because only what is on screen is drawn.
 - 🔌 **Connect in seconds.** Pelican finds the database servers running on your Mac. You can also paste a `postgres://…` URL. Passwords are stored as plain text, for local use.
 
 ## ✨ Features
 
 | | |
 |---|---|
+| <img src="docs/screenshots/agent.png" alt="The agent asks before running an UPDATE" /> | **Agent**: see [below](#-agent). |
+| <img src="docs/screenshots/chart.png" alt="A line chart of a query result" /> | **Charts**<br/>Turn any query result into a bar, line, area, scatter or share chart, with a series per value of a column. |
+| <img src="docs/screenshots/diagram.png" alt="ER diagram" /> | **ER diagram**<br/>See the tables of a schema and the foreign keys between them, with keys only or all columns. |
+| <img src="docs/screenshots/compare.png" alt="Compare two schemas" /> | **Compare schemas**<br/>Put two schemas side by side, e.g. dev and production. Pelican lists what is missing or different and writes the script that makes B look like A. Statements that remove something are commented out. |
 | <img src="docs/screenshots/edit.png" alt="Editing rows in the grid" /> | **Edit rows in place**<br/>Double-click a cell, press ↵ or just start typing. Tab moves to the next cell. ⌫ sets NULL, ⌘⌫ deletes rows, ⌘D duplicates a row, and **+** adds one. The record panel (Space) edits the whole row, with long text and JSON on several lines.<br/><br/>Changes stay marked in the grid until you press **Save (⌘S)**. **Preview SQL** shows the statements first. They run in **one transaction**, and each must touch exactly one row, or nothing is saved. Rows are found by their primary key (MongoDB: `_id`). |
 | <img src="docs/screenshots/where.png" alt="WHERE box with autocomplete" /> | **A WHERE box that completes**<br/>The SQL expression box above every table completes column names (with their types), operators like `IS NOT NULL` and `BETWEEN`, and each engine's common functions. Click into an empty box to pick a filter you used on that table before. On MongoDB it completes field names and `$` operators. |
 | <img src="docs/screenshots/filter.png" alt="Column filter" /> | **Filter like a spreadsheet**<br/>Every column header has a filter. It lists the column's distinct values with counts, straight from the database. You can also set a condition (`=`, `>`, `contains`, `is NULL` …). Filters stack as chips you can remove one at a time.<br/><br/>Above the grid, the **SQL expression box** takes any `WHERE` clause, e.g. `total > 3000 AND ordered_at >= '2025-06-01'`. On MongoDB it takes a filter document instead. |
@@ -62,12 +68,29 @@ DBeaver can do almost anything, but most days you use a handful of features thro
 
 Also included:
 
+- **Open quickly** (⌘P): jump to any table, column, open tab, saved query or command by typing a few letters.
+- **Saved queries, parameters and formatting**: keep a query under a name, run it with values you fill in, and tidy it with ⇧⌥F.
+- **A warning before dangerous statements**, such as an `UPDATE` or `DELETE` without a `WHERE`. Mark a connection as **Production** to be asked before every change, or as **Read-only**.
+- **Import** (⇧⌘I): load a CSV file into a new or existing table, with the column types worked out for you.
+- **Server activity**: what is running, what is blocked and by whom, and a button to stop it.
+- **Follow foreign keys** from a row to the row it points to, find text in the loaded rows, and see totals for the selected cells.
+- **SSH tunnel** per connection. It uses the Mac's own `ssh`, so your keys, agent and `~/.ssh/config` work.
 - **Query Manager** (⌘J): every statement Pelican ran, whether from you, a table view or an AI client. It records time, duration, rows and result, and you can search it and filter it to errors. Double-click an entry to open it in an editor.
 - **Navigator**: connection → database → schema → tables / views → columns, with row estimates and a filter box. PostgreSQL partitioned tables show their **partitions** (sub-partitions included) under the table.
 - **Table tabs**: the Data, Columns, Indexes & keys, and DDL views of any table or collection. A partitioned table adds a **Partitions** tab (key, bounds, rows and size of each partition), and its DDL recreates the partitions too.
-- **Export** the rows you loaded to CSV, JSON, Markdown or SQL `INSERT`s.
-- **Editor tabs come back** after a restart.
+- **Export** (⇧⌘X) to Excel, CSV, JSON, Markdown or SQL `INSERT`s.
+- **Tabs come back** after a restart, tables and editors alike.
 - **Light and dark** themes follow macOS. The sidebar uses macOS vibrancy.
+
+## ✨ Agent
+
+Press ⇧⌘A and ask, e.g. *"How does revenue develop per month? Show me a chart."* With ⌘I you ask about the query or table you are looking at.
+
+- **It runs on your own [Claude Code](https://claude.com/claude-code)**, which has to be installed and signed in. Pelican has no server of its own. Rows the agent reads are sent to Claude.
+- **Access per connection**: ask first (default), off, read only, or read & write.
+- **Every change needs your OK.** The chat shows the exact statement, and nothing runs until you press **Run it**. You can allow the rest of that chat in one go.
+- Its SQL can be run or opened in an editor with one click, and charts are drawn from the real rows.
+- Chats are saved on your Mac.
 
 ## 🗄 Dumps
 
@@ -108,12 +131,12 @@ Copy data from one connection into another, usually from a shared server into a 
 | **From** | Any connection, then tick tables, or a whole schema / database with one box |
 | **To** | Any connection of the same family (SQL → SQL, MongoDB → MongoDB). Local ones are listed first. Type a schema name to copy into a new one: Pelican creates it. |
 | **If it exists** | Stop · drop and recreate · empty it first · add rows |
-| **Copy** | Tables (structure) · rows · indexes |
+| **Copy** | Tables (structure) · rows · indexes · foreign keys · views (same engine only) |
 
 - **Between different engines** the column types are mapped, e.g. PostgreSQL `jsonb` → MySQL `json`, `bytea` → `longblob`, `timestamptz` → `datetime` in UTC, MySQL `tinyint(1)` → `boolean`. Between the same engine, types and defaults are copied as written.
 - **Keys and ids**: primary keys come along, `serial` / identity / `AUTO_INCREMENT` columns stay auto-numbered, and their counters continue after the highest copied id.
 - **Big tables** stream in batches. Each batch is a multi-row `INSERT` in its own transaction, so memory stays flat. Progress shows per table, and you can cancel.
-- The source is only read. Foreign keys, triggers and views are not copied.
+- The source is only read. Triggers are not copied, and views only between two databases of the same engine.
 
 Every pair of engines was tried with mock data (PostgreSQL ⇄ MySQL ⇄ SQLite ⇄ Db2, MongoDB → MongoDB), including `bytea`, `jsonb`, `uuid`, arrays, enums, time zones and Thai text.
 
@@ -152,10 +175,14 @@ Every call shows up in the window's activity list. Queries, changes and refusals
 |---|---|
 | ⌘N | New connection |
 | ⌘T | New SQL editor |
+| ⌘P | Open quickly |
+| ⇧⌘A / ⌘I | Agent / ask the agent about this |
 | ⌘↵ / ⇧⌘↵ | Run statement / run script |
 | ⌘E / ⇧⌘E | Explain / explain analyze |
 | ⌘. | Cancel the running query |
 | ⌘R | Refresh, skipping the cache |
+| ⇧⌥F | Format SQL |
+| ⇧⌘I / ⇧⌘X | Import a file / export rows |
 | ⇧⌘D | Dump… |
 | ⇧⌘T | Transfer… |
 | ⇧⌘M | AI access (MCP) |
@@ -223,7 +250,10 @@ Everything is in `~/Library/Application Support/Pelican/`:
 | `connections.json` | Your connections, passwords and per-connection proxy included (plain text, mode 600) |
 | `config.json` | Settings (including the app proxy), MCP settings, per-connection AI access, window layout |
 | `history.jsonl` | The Query Manager log (last 5,000 entries) |
+| `activity.jsonl` | What AI clients and the agent did |
+| `saved.json`, `tabs.json` | Saved queries, open tabs |
 | `scripts/` | Open SQL editor tabs |
+| `agent/` | Agent chats |
 
 Cached results live only in memory and are gone when you quit.
 
@@ -236,13 +266,17 @@ electron/
   dump.cjs            native tools + built-in streaming dumper
   transfer.cjs        copy tables between connections, with type mapping
   mcp.cjs             MCP server (Streamable HTTP) and permission checks
+  agent.cjs           the agent: runs your Claude Code, with its own private tools and approvals
+  compare.cjs         schema compare and the script that evens them out
+  export.cjs · import.cjs · xlsx.cjs   files in and out
+  ssh.cjs             SSH tunnels through the system ssh
   proxy.cjs           proxy URLs, no-proxy rules, HTTP CONNECT / SOCKS5 dialing, local tunnels (no dependencies)
   netroute.cjs        picks direct or proxied for each connection and opens its tunnel
   drivers/            pg · mysql · sqlite (worker thread) · mongo · db2, one interface
   lib/sqltext.cjs     statement splitting, read-only checks, quoting
 src/
-  views/              sidebar, table tab, SQL editor, Query Manager
-  dialogs/            connection, dump, transfer, AI access, settings
+  views/              sidebar, table tab, SQL editor, agent, diagram, compare, activity, quick open, Query Manager
+  dialogs/            connection, dump, transfer, import, export, AI access, settings
   ui/                 virtual grid with filters and editing, plan viewer, CodeMirror setup
 scripts/              dev, packaging, release, demo data
 test/                 node --test suites
@@ -262,6 +296,17 @@ test/                 node --test suites
 
 **ทำอะไรได้บ้าง**
 
+- **Agent (⇧⌘A):**
+  - ถามเป็นภาษาคนได้เลย มันหาตาราง เขียนและรัน SQL แล้ววาดกราฟให้
+  - ใช้ Claude Code ของคุณเอง (ต้องติดตั้งและล็อกอินไว้ก่อน) แถวข้อมูลที่ agent อ่านจะถูกส่งไปที่ Claude
+  - ตั้งสิทธิ์แยกแต่ละ connection ได้ และทุกคำสั่งที่แก้ข้อมูลจะแสดงให้ดูก่อน ไม่กดอนุญาตก็ไม่รัน
+- **เร็วขึ้นกับฐานข้อมูลใหญ่:** แถบซ้ายที่มี 3,000 ตารางเปิดในไม่ถึง 0.1 วินาที และตารางที่มี 200 คอลัมน์เลื่อนได้ลื่น
+- **เปิดเร็ว (⌘P):** พิมพ์ไม่กี่ตัวเพื่อไปยังตาราง คอลัมน์ แท็บ query ที่บันทึกไว้ หรือคำสั่ง
+- **กราฟ, ER diagram และเทียบ schema:** เปลี่ยนผลลัพธ์เป็นกราฟ ดูความสัมพันธ์ของตาราง และเทียบสอง schema พร้อมสคริปต์ที่ทำให้เหมือนกัน
+- **นำเข้า CSV (⇧⌘I) และส่งออก Excel, CSV, JSON (⇧⌘X)**
+- **Query ที่บันทึกไว้:** ใส่พารามิเตอร์ได้ จัดรูปแบบ SQL ได้ (⇧⌥F) และเตือนก่อนรันคำสั่งอันตราย
+- **Server activity:** ดูว่าอะไรกำลังรันหรือติดล็อกอยู่ และสั่งหยุดได้
+- **SSH tunnel:** ตั้งได้แต่ละ connection ใช้ key และ `~/.ssh/config` ของเครื่อง
 - **Dump:**
   - เลือกได้ว่าจะ dump ทั้ง database, เฉพาะบาง schema หรือเฉพาะบางตาราง
   - เลือกได้ว่าเอาโครงสร้าง ข้อมูล หรือทั้งสองอย่าง
@@ -275,7 +320,7 @@ test/                 node --test suites
   - คัดลอกตาราง ทั้ง schema หรือทั้ง database จาก server อื่นมาลง database ในเครื่องเรา
   - ข้าม engine ได้ เช่น PostgreSQL → SQLite, MySQL → PostgreSQL, Db2 → MySQL โดยแปลงชนิดคอลัมน์ให้เอง
   - เลือกได้ว่าถ้ามีตารางชื่อเดียวกันอยู่แล้วจะ หยุด, ลบแล้วสร้างใหม่, ล้างข้อมูลก่อน หรือเพิ่มแถวต่อท้าย
-  - คัดลอก primary key, index และ id ที่รันอัตโนมัติมาด้วย ตารางใหญ่แค่ไหนก็ไม่กินหน่วยความจำ
+  - คัดลอก primary key, foreign key, index และ id ที่รันอัตโนมัติมาด้วย (view คัดลอกได้เมื่อเป็น engine เดียวกัน) ตารางใหญ่แค่ไหนก็ไม่กินหน่วยความจำ
 - **ตัวกรอง:**
   - ช่อง SQL expression (WHERE) อยู่เหนือตาราง พิมพ์แล้วมี autocomplete ชื่อคอลัมน์ (พร้อมชนิดข้อมูล), operator และฟังก์ชันที่ใช้บ่อย คลิกช่องว่างเพื่อเลือกตัวกรองที่เคยใช้กับตารางนั้น
   - ตัวกรองรายคอลัมน์แสดงค่าที่มีในคอลัมน์พร้อมจำนวน ติ๊กเลือกได้เหมือน Excel

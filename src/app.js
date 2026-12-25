@@ -4,6 +4,8 @@ export const api = window.pelican;
 const listeners = new Map();
 export const app = {
   state: { connections: [], settings: {}, mcp: {}, types: {}, live: new Map(), errors: new Map() },
+  context: null, // what is on screen, for the agent (set by main.js)
+  agentBusy: false,
   on(evt, fn) { if (!listeners.has(evt)) listeners.set(evt, new Set()); listeners.get(evt).add(fn); return () => listeners.get(evt).delete(fn); },
   emit(evt, ...a) { for (const fn of listeners.get(evt) || []) { try { fn(...a); } catch (e) { console.error(e); } } },
   conn(id) { return this.state.connections.find((c) => c.id === id); },

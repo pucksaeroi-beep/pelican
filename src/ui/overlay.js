@@ -75,12 +75,12 @@ export function modal({ title, subtitle, body, foot, width = 560, onClose, cls =
   return { el: box, body: b, foot: f, close };
 }
 
-export function confirmBox({ title, message, ok = 'OK', danger = false, cancel = 'Cancel' }) {
+export function confirmBox({ title, message, ok = 'OK', danger = false, cancel = 'Cancel', width = 420 }) {
   return new Promise((resolve) => {
     let done = false;
     const finish = (v) => { if (done) return; done = true; m.close(); resolve(v); };
     const okBtn = h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), onclick: () => finish(true) }, ok);
-    const m = modal({ title, body: h('div', { class: 'confirm-msg' }, message), width: 420, onClose: () => finish(false),
+    const m = modal({ title, body: h('div', { class: 'confirm-msg' }, message), width, onClose: () => finish(false),
       foot: [h('span', { class: 'grow' }), h('button', { class: 'btn', onclick: () => finish(false) }, cancel), okBtn] });
     setTimeout(() => okBtn.focus(), 30);
   });

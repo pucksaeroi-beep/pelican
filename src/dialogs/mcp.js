@@ -17,7 +17,7 @@ export function mcpDialog(pre = {}) {
   const editor = h('div', { class: 'mcp-policy' });
   const activity = h('div', { class: 'mcp-activity' });
 
-  const pol = (id) => ({ access: 'off', scope: 'all', allow: {}, maxRows: 500, confirmWrites: true, ...(m.policies?.[id] || {}) });
+  const pol = (id) => ({ access: 'off', agent: 'ask', scope: 'all', allow: {}, maxRows: 500, confirmWrites: true, ...(m.policies?.[id] || {}) });
   async function setPolicy(id, value) {
     m = await api.mcp.set({ policy: { id, value } });
     app.state.mcp = m;
@@ -65,6 +65,7 @@ export function mcpDialog(pre = {}) {
       const p = pol(c.id);
       connList.append(h('button', { class: 'mcp-conn' + (sel === c.id ? ' on' : ''), onclick: () => { sel = c.id; drawConns(); drawPolicy(); } },
         engineBadge(c.type), h('span', { class: 'ell' }, c.name), h('span', { class: 'grow' }),
+        ['read', 'write'].includes(p.agent) ? h('span', { class: 'acc ' + p.agent, title: `Pelican’s agent: ${p.agent === 'write' ? 'read & write' : 'read only'}` }, '✦') : null,
         h('span', { class: 'acc ' + p.access }, p.access === 'off' ? 'Off' : p.access === 'read' ? 'Read' : 'Write'), p.access !== 'off' && p.scope === 'custom' ? h('span', { class: 'acc-scope', title: 'Only some schemas / tables' }, icon('filter')) : null));
     }
     if (!app.state.connections.length) connList.append(h('div', { class: 'muted pad' }, 'Add a connection first.'));
@@ -77,18 +78,20 @@ export function mcpDialog(pre = {}) {
     const p = pol(c.id);
     const seg = (items, cur, onPick) => h('div', { class: 'seg' }, items.map(([v, l]) => h('button', { class: cur === v ? 'on' : '', onclick: () => onPick(v) }, l)));
     editor.append(h('div', { class: 'pol-title' }, engineBadge(c.type), h('b', {}, c.name)),
-      h('div', { class: 'opt-row' }, h('span', { class: 'opt-l' }, 'AI clients can'), seg(ACCESS, p.access, (v) => setPolicy(c.id, { access: v }).then(drawPolicy))));
+      h('div', { class: 'opt-row' }, h('span', { class: 'opt-l' }, 'Other AI apps can'), seg(ACCESS, p.access, (v) => setPolicy(c.id, { access: v }).then(drawPolicy)), h('span', { class: 'muted sm' }, 'over MCP')),
+      h('div', { class: 'opt-row' }, h('span', { class: 'opt-l' }, 'Pelican’s agent can'), seg([['ask', 'Ask me first'], ...ACCESS], p.agent, (v) => setPolicy(c.id, { agent: v }).then(drawPolicy))));
+    const best = [p.access, p.agent].includes('write') ? 'write' : [p.access, p.agent].includes('read') ? 'read' : 'off';
     const note = {
-      off: 'Hidden from AI clients.',
+      off: p.agent === 'ask' ? 'Hidden from other AI apps. The agent asks you the first time it needs this connection.' : 'No AI can see this connection.',
       read: c.type === 'db2' ? 'Only SELECT-style statements (checked before running). For a hard guarantee, use a Db2 user with read-only grants.' : c.type === 'mongo' ? 'find, aggregate (no $out / $merge), count and distinct only.' : `Every query runs inside a read-only ${c.type === 'sqlite' ? 'database handle' : 'transaction'}, so the database itself refuses writes.`,
-      write: 'AI clients can also change data and structure with the execute tool.',
-    }[p.access];
-    editor.append(h('div', { class: 'pol-note ' + p.access }, icon(p.access === 'write' ? 'warning' : p.access === 'read' ? 'shield' : 'lock'), note));
-    if (p.access === 'off') return;
+      write: 'With read & write, data and structure can be changed too. In the agent panel you approve every statement.',
+    }[best];
+    editor.append(h('div', { class: 'pol-note ' + best }, icon(best === 'write' ? 'warning' : best === 'read' ? 'shield' : 'lock'), note));
+    if (p.access === 'off' && p.agent === 'off') return;
     if (p.access === 'write') {
       const cb = h('input', { type: 'checkbox', checked: p.confirmWrites !== false });
       cb.addEventListener('change', () => setPolicy(c.id, { confirmWrites: cb.checked }));
-      editor.append(h('label', { class: 'check' }, cb, h('span', {}, 'Ask me before every change'), h('small', { class: 'muted' }, '(a dialog shows the statement)')));
+      editor.append(h('label', { class: 'check' }, cb, h('span', {}, 'Ask me before every change from another app'), h('small', { class: 'muted' }, '(in that app, or in a dialog here if it cannot ask)')));
     }
     const mr = h('input', { class: 'input sm mono', type: 'number', min: 1, max: 5000, value: p.maxRows || 500, style: { width: '90px' } });
     mr.addEventListener('change', () => setPolicy(c.id, { maxRows: Math.max(1, Math.min(5000, +mr.value || 500)) }));
@@ -143,14 +146,14 @@ export function mcpDialog(pre = {}) {
     const items = (list || await api.mcp.activity()).slice(-60).reverse();
     if (!items.length) { activity.append(h('div', { class: 'muted pad' }, 'Nothing yet. Calls from AI clients show up here — and in the Query Manager.')); return; }
     for (const e of items) activity.append(h('div', { class: 'act-row' + (e.ok ? '' : e.denied ? ' denied' : ' err'), title: e.error || e.sql || '' },
-      h('span', { class: 'muted' }, new Date(e.time).toLocaleTimeString('en-GB')), h('span', { class: 'tag mcp' }, e.tool), h('span', {}, e.connection),
-      h('span', { class: 'mono ell' }, e.sql || ''), h('span', { class: e.ok ? 'ok' : 'err-text' }, e.ok ? (e.rows != null ? `${e.rows} rows` : 'ok') : e.denied ? 'denied' : 'error'), h('span', { class: 'muted' }, fmtMs(e.ms))));
+      h('span', { class: 'muted' }, new Date(e.time).toLocaleTimeString('en-GB')), h('span', { class: 'tag mcp', title: e.agent ? 'Pelican’s agent' : 'Another AI app' }, (e.agent ? '✦ ' : '') + e.tool), h('span', {}, e.connection),
+      h('span', { class: 'mono ell' }, e.sql || ''), h('span', { class: e.ok ? 'ok' : 'err-text' }, e.ok ? (e.rows != null ? `${e.rows} row${e.rows === 1 ? '' : 's'}` : 'ok') : e.denied ? 'denied' : 'error'), h('span', { class: 'muted' }, fmtMs(e.ms))));
   }
 
   drawHead(); drawConns(); drawPolicy(); drawActivity();
   const offAct = api.on.mcpActivity(() => drawActivity());
   const md = modal({
-    title: 'AI access (MCP)', subtitle: 'Let AI clients such as Claude Code use your databases — only the ones you choose, only the way you choose.', width: 940, cls: 'mcp-modal',
+    title: 'AI access', subtitle: 'What the agent panel, and other AI apps such as Claude Code (over MCP), may do with each database.', width: 940, cls: 'mcp-modal',
     body: h('div', { class: 'mcp' }, head, h('div', { class: 'mcp-main' }, connList, editor), activity),
     foot: [h('span', { class: 'muted sm' }, icon('lock'), ' The server listens on 127.0.0.1 only and needs the token.'), h('span', { class: 'grow' }), h('button', { class: 'btn primary', onclick: () => md.close() }, 'Done')],
     onClose: () => offAct(),

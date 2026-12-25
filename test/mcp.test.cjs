@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { McpServer, allowed } = require('../electron/mcp.cjs');
+const { McpServer, allowed, fit, tokens } = require('../electron/mcp.cjs');
 const { SqliteDriver } = require('../electron/drivers/sqlite.cjs');
 
 process.removeAllListeners('warning');
@@ -79,4 +79,71 @@ test('MCP over HTTP', async (t) => {
   assert.match(confirmed.sql, /update users/);
   const unknown = await tool('query', { connection: 'nope', sql: 'select 1' });
   assert.ok(unknown.isError);
+});
+
+test('changes are approved in the AI client when it can ask, with a pause for 10 minutes', async (t) => {
+  const driver = new SqliteDriver({ type: 'sqlite', file: ':memory:' });
+  await driver.connect();
+  await driver.query(null, 'create table t (id integer primary key, order_total real)');
+  const conns = [{ id: 'c1', name: 'local', type: 'sqlite' }, { id: 'ro', name: 'prod', type: 'sqlite', readOnly: true }];
+  const mcp = { port: 0, token: 'tok', policies: { c1: { access: 'write' }, ro: { access: 'write' } } };
+  let dialogs = 0;
+  const server = new McpServer({ config: () => ({ mcp, connections: conns }), open: async () => ({ driver }), log: () => {}, activity: () => {}, confirm: async () => { dialogs++; return false; } });
+  const port = await server.start();
+  t.after(async () => { await server.stop(); await driver.close(); });
+  const url = `http://127.0.0.1:${port}/mcp`;
+  let sid = '';
+  const post = (body, accept = 'application/json, text/event-stream') => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok', Accept: accept, ...(sid ? { 'Mcp-Session-Id': sid } : {}) }, body: JSON.stringify(body) });
+  const init = async (capabilities) => { sid = ''; const r = await post({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities } }); sid = r.headers.get('mcp-session-id'); };
+  /** A tool call as a client that can show forms makes it: reads the event stream and answers questions. */
+  const call = async (name, args, reply) => {
+    const res = await post({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args } });
+    if (!/event-stream/.test(res.headers.get('content-type'))) return { result: (await res.json()).result, asked: [] };
+    let buf = ''; const asked = []; const dec = new TextDecoder();
+    for await (const chunk of res.body) {
+      buf += dec.decode(chunk, { stream: true });
+      const parts = buf.split('\n\n'); buf = parts.pop();
+      for (const p of parts) {
+        const m = JSON.parse(p.split('\n').find((l) => l.startsWith('data: ')).slice(6));
+        if (m.id === 7) return { result: m.result, asked };
+        asked.push(m);
+        assert.strictEqual((await post({ jsonrpc: '2.0', id: m.id, result: reply })).status, 202);
+      }
+    }
+  };
+  const insert = { connection: 'local', sql: 'insert into t (order_total) values (1)' };
+  const rows = async () => (await driver.query(null, 'select count(*) from t')).rows[0][0];
+  await init({ elicitation: {} });
+  const no = await call('execute', insert, { action: 'decline' });
+  assert.strictEqual(no.asked[0].method, 'elicitation/create');
+  assert.match(no.asked[0].params.message, /local.*insert into t/s);
+  assert.ok(no.result.isError && await rows() === 0);
+  const once = await call('execute', insert, { action: 'accept', content: {} });
+  assert.ok(!once.result.isError && await rows() === 1);
+  await call('execute', insert, { action: 'accept', content: { allow_10_min: true } });
+  assert.strictEqual((await call('execute', insert)).asked.length, 0, 'allowed for 10 minutes');
+  assert.strictEqual(await rows(), 3);
+  assert.strictEqual(dialogs, 0);
+  assert.match((await call('execute', { ...insert, connection: 'prod' }, { action: 'accept' })).result.content[0].text, /opened read-only/);
+
+  server.grants.clear();
+  await init({}); // a client without forms: Pelican's own dialog
+  assert.ok((await call('execute', insert)).result.isError);
+  assert.strictEqual(dialogs, 1);
+
+  const found = JSON.parse((await call('search_schema', { connection: 'local', text: 'total' })).result.content[0].text);
+  assert.deepStrictEqual(found.matches, [{ table: 'main.t', columns: ['order_total REAL'] }]);
+});
+
+test('long answers are cut to what AI clients accept', () => {
+  const big = { columns: [{ name: 'a' }], rows: Array.from({ length: 5000 }, (_, i) => [i, 'x'.repeat(100)]), row_count: 5000 };
+  const out = JSON.parse(fit(big));
+  assert.ok(tokens(fit(big)) <= 18000);
+  assert.ok(out.rows.length > 100 && out.rows.length < 5000);
+  assert.strictEqual(out.truncated, true);
+  assert.match(out.note, /of 5000 fit/);
+  const thai = JSON.parse(fit({ rows: Array.from({ length: 2000 }, () => ['ข้อความภาษาไทย'.repeat(5)]) }));
+  assert.ok(thai.rows.length < 300, 'Thai text costs more tokens');
+  assert.ok(tokens(fit({ rows: [['y'.repeat(200000)], ['z']] })) <= 18500, 'even one huge row');
+  assert.strictEqual(fit({ rows: [[1]] }), '{"rows":[[1]]}');
 });

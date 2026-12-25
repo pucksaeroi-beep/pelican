@@ -48,7 +48,7 @@ export function connectionDialog(existing) {
     el.addEventListener('input', () => { c[k] = opts.type === 'number' ? +el.value : el.value; if (!nameTouched && k !== 'name') nameIn.value = c.name = autoName(); });
     return el;
   };
-  const check = (k, label) => { const el = h('input', { type: 'checkbox', checked: !!c[k] }); el.addEventListener('change', () => { c[k] = el.checked; }); return h('label', { class: 'check' }, el, h('span', {}, label)); };
+  const check = (k, label, hint) => { const el = h('input', { type: 'checkbox', checked: !!c[k] }); el.addEventListener('change', () => { c[k] = el.checked; }); return h('label', { class: 'check' }, el, h('span', {}, label), hint ? h('small', { class: 'muted' }, hint) : null); };
   const sslSel = () => { const s = h('select', { class: 'input' }, [['', 'Off'], ['require', 'Require (don\'t verify)'], ['verify', 'Verify certificate']].map(([v, l]) => h('option', { value: v, selected: (c.ssl || '') === v }, l))); s.addEventListener('change', () => { c.ssl = s.value; }); return s; };
   const nameIn = h('input', { class: 'input', value: c.name || '', placeholder: 'Name in the sidebar' });
   nameIn.addEventListener('input', () => { c.name = nameIn.value; nameTouched = true; });
@@ -63,8 +63,7 @@ export function connectionDialog(existing) {
       form.append(
         field('Database file', h('div', { class: 'with-btns' }, fileIn,
           h('button', { class: 'btn', onclick: async () => { const p = await api.conn.pickFile({}); if (p) { fileIn.value = c.file = p; if (!nameTouched) nameIn.value = c.name = autoName(); } } }, 'Open…'),
-          h('button', { class: 'btn', onclick: async () => { const p = await api.conn.pickFile({ create: true }); if (p) { fileIn.value = c.file = p; if (!nameTouched) nameIn.value = c.name = autoName(); } } }, 'New…'))),
-        check('readOnly', 'Open read-only'));
+          h('button', { class: 'btn', onclick: async () => { const p = await api.conn.pickFile({ create: true }); if (p) { fileIn.value = c.file = p; if (!nameTouched) nameIn.value = c.name = autoName(); } } }, 'New…'))));
     } else {
       form.append(row(field('Host', text('host', 'localhost')), h('div', { class: 'f-port' }, field('Port', text('port', String(types[c.type]?.port || ''), { type: 'number' })))));
       if (c.type === 'mongo') {
@@ -77,11 +76,26 @@ export function connectionDialog(existing) {
         if (c.type === 'postgres') form.append(check('showAllDatabases', 'Show all databases on this server'));
       }
     }
-    if (c.type !== 'sqlite') form.append(proxyRow());
+    if (c.type !== 'sqlite') form.append(sshRows(), proxyRow());
+    form.append(h('div', { class: 'conn-safe' }, check('readOnly', 'Read-only', 'nothing can be changed through this connection'), check('guard', 'Production', 'ask before every change')));
     const colors = h('div', { class: 'colors' }, COLORS.map((col) => h('button', { class: 'color' + ((c.color || '') === col ? ' on' : '') + (col ? '' : ' none'), style: { background: col || 'transparent' }, title: col ? 'Colour tag (handy for production)' : 'No colour', onclick: (e) => { c.color = col; colors.querySelectorAll('.color').forEach((x) => x.classList.toggle('on', x === e.currentTarget)); } })));
     form.append(row(field('Name', nameIn), field('Colour', colors)));
   }
 
+  /** Reach the server through another machine with ssh. Uses the Mac's own ssh, so keys and ~/.ssh/config work. */
+  function sshRows() {
+    const box = h('div', { class: 'ssh-box' });
+    const draw = () => {
+      const on = h('input', { type: 'checkbox', checked: !!c.sshOn }); on.addEventListener('change', () => { c.sshOn = on.checked; draw(); });
+      clear(box).append(h('label', { class: 'check' }, on, h('span', {}, 'Connect through an SSH tunnel'), h('small', { class: 'muted' }, 'the host above is looked up from the SSH server')));
+      if (!c.sshOn) return;
+      box.append(h('div', { class: 'frow' }, field('SSH host', text('sshHost', 'bastion.example.com, or a Host from ~/.ssh/config')), h('div', { class: 'f-port' }, field('Port', text('sshPort', '22')))),
+        h('div', { class: 'frow' }, field('SSH user', text('sshUser', 'from ~/.ssh/config')), field('Private key file', text('sshKey', '~/.ssh/id_ed25519 (optional)', { mono: true }))),
+        h('small', { class: 'muted' }, 'Signs in with your SSH keys and agent. A key with a passphrase has to be in the agent (ssh-add).'));
+    };
+    draw();
+    return box;
+  }
   /** Network: the app's proxy setting, no proxy, or this connection's own proxy. */
   function proxyRow() {
     const app_ = app.state.settings.proxy || { mode: 'none' };

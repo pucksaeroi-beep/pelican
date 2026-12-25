@@ -363,4 +363,4 @@ function shell(v) {
   return JSON.stringify(v);
 }
 
-module.exports = { runDump, toolsStatus, nativeTool, findTools, shell };
+module.exports = { runDump, toolsStatus, nativeTool, findTools, shell, Out };

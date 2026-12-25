@@ -2,7 +2,8 @@
 const mysql = require('mysql2/promise');
 const mysqlCb = require('mysql2');
 const { cell, treeFromIndented, txMismatch } = require('./base.cjs');
-const { statementKind, quoteIdent, qualified } = require('../lib/sqltext.cjs');
+const { byTable, groupKeys } = require('./catalog.cjs');
+const { statementKind, firstWord, quoteIdent, qualified } = require('../lib/sqltext.cjs');
 
 const SYSTEM = /^(mysql|sys|performance_schema|information_schema)$/i;
 
@@ -26,6 +27,7 @@ class MysqlDriver {
         ...(c.tunnel ? { stream: () => require('net').connect(c.tunnel.port, c.tunnel.host) } : {}),
       });
       this._pool.pool.on('error', () => {});
+      if (c.readOnly) this._pool.pool.on('connection', (conn) => conn.query('SET SESSION TRANSACTION READ ONLY', () => {}));
     }
     return this._pool;
   }
@@ -72,9 +74,26 @@ class MysqlDriver {
       concat('(', group_concat(column_name order by ordinal_position), ') → ', referenced_table_name, '(', group_concat(referenced_column_name order by ordinal_position), ')') as def
       from information_schema.key_column_usage where table_schema = ? and table_name = ? and referenced_table_name is not null group by constraint_name, referenced_table_schema, referenced_table_name`, [schema, table]);
   }
+  async allColumns(db, schema) {
+    const [rows] = await this.pool.query({ rowsAsArray: true, sql: `select table_name, column_name, column_type, column_key = 'PRI' from information_schema.columns where table_schema = ? order by table_name, ordinal_position limit 300000` }, [schema]);
+    return byTable(rows);
+  }
+  async relations(db, schema, table) {
+    const side = (p) => `(k.${p}table_schema = ?${table ? ` and k.${p}table_name = ?` : ''})`;
+    const args = table ? [schema, table] : [schema];
+    const rows = await this.q(`select k.constraint_name as name, k.table_schema as sch, k.table_name as tab, k.column_name as col, k.referenced_table_schema as rsch, k.referenced_table_name as rtab, k.referenced_column_name as rcol,
+        r.delete_rule as del, r.update_rule as upd
+      from information_schema.key_column_usage k left join information_schema.referential_constraints r on r.constraint_schema = k.constraint_schema and r.constraint_name = k.constraint_name and r.table_name = k.table_name
+      where k.referenced_table_name is not null and (${side('')} or ${side('referenced_')}) order by k.table_schema, k.table_name, k.constraint_name, k.ordinal_position`, [...args, ...args]);
+    return groupKeys(rows);
+  }
   async ddl(db, schema, table) {
     const rows = await this.q(`show create table ${qualified(schema, table, 'mysql')}`);
     const r = rows[0];
+    if (r['Create View']) { // SHOW CREATE leaves the database out of names when the connection happens to be in it; this does not
+      const [v] = await this.q('select view_definition as d from information_schema.views where table_schema = ? and table_name = ?', [schema, table]);
+      if (v?.d) return `CREATE VIEW ${qualified(schema, table, 'mysql')} AS ${v.d};\n`;
+    }
     return (r['Create Table'] || r['Create View']) + ';\n';
   }
 
@@ -82,78 +101,138 @@ class MysqlDriver {
     if (!session) { const c = await this.pool.getConnection(); return { c, done: () => c.release() }; }
     let s = this.sessions.get(session);
     if (!s) { s = { conn: await this.pool.getConnection() }; this.sessions.set(session, s); }
-    return { c: s.conn, done: () => {} };
+    await s.busy; // the last SELECT was cut short and is still being stopped
+    if (this.sessions.get(session) !== s) return this.conn(session); // it had to be dropped
+    return { c: s.conn, done: () => {}, s };
   }
-  endSession(session) { const s = this.sessions.get(session); if (s) { s.conn.release(); this.sessions.delete(session); } }
+  // destroyed, not released: the session may have an open transaction or changed settings
+  endSession(session) { const s = this.sessions.get(session); if (s) { s.conn.destroy(); this.sessions.delete(session); } }
+  /** `use` costs a round trip, so only when the connection is somewhere else. */
+  async useSchema(c, schema) {
+    if (!schema || c.connection.pelicanSchema === schema) return;
+    await c.query(`use ${quoteIdent(schema, 'mysql')}`);
+    c.connection.pelicanSchema = schema;
+  }
   async tx(db, stmts) {
+    return this.bulk(db, async (exec) => {
+      const out = [];
+      for (const st of stmts) {
+        const n = await exec(st.sql, st.params);
+        out.push(n);
+        if (st.expect != null && n !== st.expect) throw new Error(txMismatch(st, n));
+      }
+      return out;
+    });
+  }
+  /** A transaction that takes statements one by one: fn(exec) → commit, or roll everything back. */
+  async bulk(db, fn) {
     const c = await this.pool.getConnection();
     try {
       await c.query('START TRANSACTION');
-      const out = [];
-      for (const st of stmts) {
-        const [r] = await c.query(st.sql, st.params || []);
-        out.push(r.affectedRows);
-        if (st.expect != null && r.affectedRows !== st.expect) throw new Error(txMismatch(st, r.affectedRows));
-      }
+      const out = await fn(async (sql, params) => (await c.query(sql, params || []))[0].affectedRows);
       await c.query('COMMIT');
       return out;
     } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; } finally { c.release(); }
   }
 
   async query(db, sql, params = [], { maxRows = 1000, readOnly = false, session, runId, schema } = {}) {
-    const { c, done } = await this.conn(readOnly ? null : session);
-    if (runId) this.running.set(runId, c.threadId);
-    let dropped = false;
+    const { c, done, s } = await this.conn(readOnly ? null : session);
+    const tid = c.threadId;
+    if (runId) this.running.set(runId, tid);
+    let stopping = null;
     try {
-      if (schema) await c.query(`use ${quoteIdent(schema, 'mysql')}`);
+      await this.useSchema(c, schema);
       if (readOnly) await c.query('START TRANSACTION READ ONLY');
       if (statementKind(sql, 'mysql') === 'read') {
         // stream so a huge SELECT stops after maxRows instead of loading everything
         const res = await streamRows(c.connection, sql, params, maxRows);
-        if (res.truncated) { // stop the server sending the rest: drop this connection
-          c.destroy(); dropped = true;
-          if (session) this.sessions.delete(session);
-        }
-        return { columns: res.fields.map(colOf), rows: res.rows.map((r) => r.map(cell)), affected: null, truncated: res.truncated, command: 'SELECT' };
+        if (res.truncated) stopping = this.stopQuery(c, tid, res.ended);
+        for (const r of res.rows) for (let i = 0; i < r.length; i++) r[i] = cell(r[i]);
+        return { columns: res.fields.map(colOf), rows: res.rows, affected: null, truncated: res.truncated, command: 'SELECT' };
       }
+      if (firstWord(sql, 'mysql') === 'use') c.connection.pelicanSchema = null;
       const [r, fields] = await c.query({ sql, values: params, rowsAsArray: true });
       if (Array.isArray(r)) {
-        const truncated = r.length > maxRows;
-        return { columns: (fields || []).map(colOf), rows: r.slice(0, maxRows).map((x) => x.map(cell)), affected: null, truncated, command: 'SELECT' };
+        // CALL can return several result sets followed by an OK packet: show the first set
+        const many = Array.isArray(fields?.[0]) || fields?.some?.((f) => f === undefined);
+        const rows = many ? r.find(Array.isArray) || [] : r;
+        const cols = many ? fields.find(Array.isArray) || [] : fields || [];
+        return { columns: cols.map(colOf), rows: rows.slice(0, maxRows).map((x) => x.map(cell)), affected: null, truncated: rows.length > maxRows, command: 'SELECT' };
       }
       return { columns: [], rows: [], affected: r.affectedRows, truncated: false, command: sql.trim().split(/\s+/)[0].toUpperCase(), info: r.info || undefined };
     } finally {
       if (runId) this.running.delete(runId);
-      if (!dropped) {
+      const rest = (async () => {
+        if (stopping && !(await stopping)) { if (s) this.sessions.delete(session); return; }
         if (readOnly) await c.query('ROLLBACK').catch(() => {});
         done();
-      }
+      })();
+      if (s) s.busy = rest;
     }
+  }
+  /** Enough rows arrived: stop the server sending the rest. The connection (and its transaction) lives on. */
+  async stopQuery(c, tid, ended) {
+    const late = new Promise((r) => { setTimeout(() => r('late'), 5000).unref?.(); });
+    const ok = await this.q(`KILL QUERY ${tid | 0}`).then(() => Promise.race([ended.then(() => 'ended'), late]), () => 'failed');
+    if (ok === 'ended') return true;
+    c.destroy();
+    return false;
+  }
+  async describeSource(db, columns) {
+    const names = [...new Set(columns.map((c) => c.src && `${c.src.schema}\u0000${c.src.table}`).filter(Boolean))].map((x) => x.split('\u0000'));
+    if (!names.length) return columns.map(() => null);
+    const rows = await this.q(`select table_schema as s, table_name as t, table_type as k from information_schema.tables where ${names.map(() => '(table_schema = ? and table_name = ?)').join(' or ')}`, names.flat());
+    const kind = new Map(rows.map((r) => [`${r.s}\u0000${r.t}`, /VIEW/.test(r.k) ? 'view' : 'table']));
+    return columns.map((c) => { const k = c.src && kind.get(`${c.src.schema}\u0000${c.src.table}`); return k ? { ...c.src, kind: k } : null; });
   }
   async cancel(runId) {
     const tid = this.running.get(runId);
     if (tid) await this.q(`KILL QUERY ${tid | 0}`).catch(() => {});
   }
-  async *stream(db, sql, batch = 2000) {
+  async *stream(db, sql, batch = 2000, { params = [], schema } = {}) {
     const c = await this.pool.getConnection();
+    let clean = false;
     try {
-      const q = c.connection.query({ sql, rowsAsArray: true, typeCast: rawCast });
+      await this.useSchema(c, schema);
+      const q = c.connection.query({ sql, values: params, rowsAsArray: true, typeCast: rawCast });
       let fields = [];
       let buf = [];
+      let sent = false;
       const it = q.stream({ highWaterMark: batch });
       q.on('fields', (f) => { fields = f; });
       for await (const row of it) {
         buf.push(row);
-        if (buf.length >= batch) { yield { rows: buf, fields }; buf = []; }
+        if (buf.length >= batch) { yield { rows: buf, fields }; buf = []; sent = true; }
       }
-      if (buf.length) yield { rows: buf, fields };
-    } finally { c.release(); }
+      clean = true;
+      if (buf.length || !sent) yield { rows: buf, fields };
+    } finally { if (clean) c.release(); else c.destroy(); } // stopped half-way: the rest of the rows are still coming
   }
+  fieldKinds(fields) {
+    return fields.map((f) => {
+      const t = MYSQL_TYPES[f.columnType];
+      if (/^(LONG|LONGLONG|SHORT|TINY|INT24|NEWDECIMAL|DECIMAL|DOUBLE|FLOAT|YEAR)$/.test(t)) return 'num';
+      if (t === 'JSON') return 'json';
+      return /BLOB|GEOMETRY|BIT/.test(t) && f.characterSet === 63 ? 'bin' : 'text';
+    });
+  }
+
+  // ---------- what the server is doing ----------
+  async activity() {
+    const [rows, waits] = await Promise.all([this.q('show full processlist'), this.q('select waiting_pid as w, blocking_pid as b from sys.innodb_lock_waits').catch(() => [])]);
+    const mine = new Set((this._pool?.pool._allConnections?.toArray?.() || []).map((c) => c.threadId));
+    // leave out the server's own threads and this very question
+    return rows.filter((r) => !/^(Daemon|Binlog Dump)/.test(r.Command) && !(r.Command === 'Query' && !r.Info) && !/^show full processlist$/i.test(r.Info || '')).map((r) => ({
+      id: +r.Id, user: r.User, db: r.db, app: '', client: r.Host, state: r.Command === 'Sleep' ? 'idle' : 'active', wait: r.State || null,
+      blocked_by: waits.filter((x) => +x.w === +r.Id).map((x) => +x.b), tx_secs: null, secs: +r.Time, query: r.Info || '', own: mine.has(+r.Id),
+    })).sort((a, b) => (b.state === 'active') - (a.state === 'active') || b.secs - a.secs);
+  }
+  async kill(id, { end = false } = {}) { await this.q(`KILL ${end ? '' : 'QUERY '}${id | 0}`); }
 
   async explain(db, sql, { analyze = false, schema } = {}) {
     const { c, done } = await this.conn();
     try {
-      if (schema) await c.query(`use ${quoteIdent(schema, 'mysql')}`);
+      await this.useSchema(c, schema);
       let text;
       try {
         const [rows] = await c.query(analyze ? `EXPLAIN ANALYZE ${sql}` : `EXPLAIN FORMAT=TREE ${sql}`);
@@ -170,7 +249,7 @@ class MysqlDriver {
   async planTables(db, sql, { schema } = {}) {
     const { c, done } = await this.conn();
     try {
-      if (schema) await c.query(`use ${quoteIdent(schema, 'mysql')}`);
+      await this.useSchema(c, schema);
       await c.query(`EXPLAIN ${sql}`);
       const [w] = await c.query('SHOW WARNINGS');
       const note = (w.find((x) => x.Code === 1003) || {}).Message || '';
@@ -185,19 +264,22 @@ class MysqlDriver {
   }
 }
 
+/** The first `max` rows. When there are more, resolves early with truncated = true; `ended` settles once the server stopped. */
 function streamRows(conn, sql, values, max) {
+  let over;
+  const ended = new Promise((r) => { over = r; });
   return new Promise((resolve, reject) => {
     const rows = [];
     let fields = [];
     let truncated = false;
     const q = conn.query({ sql, values, rowsAsArray: true });
-    q.on('error', reject)
-      .on('fields', (f) => { fields = f || []; })
+    q.on('error', (e) => { over(); reject(e); })
+      .on('fields', (f) => { if (!fields.length) fields = f || []; })
       .on('result', (row) => {
-        if (rows.length < max) rows.push(row);
-        else if (!truncated) { truncated = true; resolve({ rows, fields, truncated }); }
+        if (rows.length < max) { if (Array.isArray(row)) rows.push(row); }
+        else if (!truncated) { truncated = true; resolve({ rows, fields, truncated, ended }); }
       })
-      .on('end', () => resolve({ rows, fields, truncated }));
+      .on('end', () => { over(); resolve({ rows, fields, truncated, ended }); });
   });
 }
 // keep dump values close to the wire: Buffers for binary, strings for the rest
@@ -211,7 +293,7 @@ const colOf = (f) => {
   const t = MYSQL_TYPES[f.columnType] || String(f.columnType);
   let type = FRIENDLY[t] || t.toLowerCase();
   if (type === 'text' && f.characterSet === 63) type = 'blob';
-  return { name: f.name, type, table: f.orgTable || undefined };
+  return { name: f.name, type, src: f.orgTable ? { schema: f.schema, table: f.orgTable, column: f.orgName } : undefined };
 };
 const MYSQL_TYPES = Object.fromEntries(Object.entries(mysqlCb.Types).map(([k, v]) => [v, k]));
 

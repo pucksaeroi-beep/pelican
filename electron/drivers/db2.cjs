@@ -1,6 +1,7 @@
 'use strict';
 // IBM Db2 (LUW) through ibm_db, which bundles IBM's CLI driver.
 const { cell, Queue, txMismatch } = require('./base.cjs');
+const { byTable } = require('./catalog.cjs');
 const { statementKind, quoteIdent, qualified } = require('../lib/sqltext.cjs');
 
 let ibmdb;
@@ -52,6 +53,17 @@ class Db2Driver {
       FROM SYSCAT.COLUMNS C WHERE C.TABSCHEMA = ? AND C.TABNAME = ? ORDER BY C.COLNO`, [schema, table]);
     return r.map((x) => ({ name: x.NAME, type: db2Type(x), nullable: x.NULLS === 'Y', default: x.DEF, pk: x.KEYSEQ != null, comment: x.REMARKS || null, ident: x.IDENTITY === 'Y' }));
   }
+  async allColumns(db, schema) {
+    const r = await this.rows(`SELECT RTRIM(C.TABNAME) AS T, RTRIM(C.COLNAME) AS NAME, C.TYPENAME, C.LENGTH, C.SCALE, C.KEYSEQ FROM SYSCAT.COLUMNS C
+      JOIN SYSCAT.TABLES B ON B.TABSCHEMA = C.TABSCHEMA AND B.TABNAME = C.TABNAME AND B.TYPE IN ('T','V','S','N','G') WHERE C.TABSCHEMA = ? ORDER BY C.TABNAME, C.COLNO`, [schema]);
+    return byTable(r.map((x) => [x.T, x.NAME, db2Type(x), x.KEYSEQ != null]));
+  }
+  async relations(db, schema, table) {
+    const r = await this.rows(`SELECT RTRIM(CONSTNAME) AS NAME, RTRIM(TABSCHEMA) AS S, RTRIM(TABNAME) AS T, RTRIM(REFTABSCHEMA) AS RS, RTRIM(REFTABNAME) AS RT, FK_COLNAMES, PK_COLNAMES, DELETERULE AS D FROM SYSCAT.REFERENCES
+      WHERE (TABSCHEMA = ?${table ? ' AND TABNAME = ?' : ''}) OR (REFTABSCHEMA = ?${table ? ' AND REFTABNAME = ?' : ''}) ORDER BY TABSCHEMA, TABNAME, CONSTNAME`, table ? [schema, table, schema, table] : [schema, schema]);
+    const cols = (s) => s.trim().split(/\s+/);
+    return r.map((x) => ({ name: x.NAME, schema: x.S, table: x.T, columns: cols(x.FK_COLNAMES), ref_schema: x.RS, ref_table: x.RT, ref_columns: cols(x.PK_COLNAMES), on_delete: { C: 'CASCADE', N: 'SET NULL', R: 'RESTRICT' }[x.D] || null, on_update: null }));
+  }
   async indexes(db, schema, table) {
     const r = await this.rows(`SELECT RTRIM(INDNAME) AS NAME, UNIQUERULE, COLNAMES FROM SYSCAT.INDEXES WHERE TABSCHEMA = ? AND TABNAME = ? ORDER BY UNIQUERULE = 'P' DESC, INDNAME`, [schema, table]).catch(() => this.rows(`SELECT RTRIM(INDNAME) AS NAME, UNIQUERULE, COLNAMES FROM SYSCAT.INDEXES WHERE TABSCHEMA = ? AND TABNAME = ? ORDER BY INDNAME`, [schema, table]));
     return r.map((x) => ({ name: x.NAME, unique: x.UNIQUERULE !== 'D', primary: x.UNIQUERULE === 'P', columns: String(x.COLNAMES).replace(/^[+-]/, '').split(/[+-]/).join(', '), def: x.COLNAMES }));
@@ -85,6 +97,7 @@ class Db2Driver {
   }
 
   async query(db, sql, params = [], { maxRows = 1000, schema } = {}) {
+    if (this.cfg.readOnly && statementKind(sql, 'db2') !== 'read') throw new Error('This connection is read-only.');
     return this.queue.run(async () => {
       await this.useSchema(schema);
       const stmt = await this.conn.prepare(sql);
@@ -106,33 +119,44 @@ class Db2Driver {
     });
   }
   async tx(db, stmts) {
+    return this.bulk(db, async (exec) => {
+      const out = [];
+      for (const st of stmts) {
+        const n = await exec(st.sql, st.params);
+        out.push(n);
+        if (st.expect != null && n !== st.expect) throw new Error(txMismatch(st, n));
+      }
+      return out;
+    });
+  }
+  /** A transaction that takes statements one by one: fn(exec) → commit, or roll everything back. */
+  async bulk(db, fn) {
     return this.queue.run(async () => {
       this.conn.beginTransactionSync();
       try {
-        const out = [];
-        for (const st of stmts) {
-          const stmt = await this.conn.prepare(st.sql);
-          let n;
-          try { n = await stmt.executeNonQuery((st.params || []).map(db2Param)); } finally { stmt.closeSync(); }
-          out.push(n);
-          if (st.expect != null && n !== st.expect) throw new Error(txMismatch(st, n));
-        }
+        const out = await fn(async (sql, params) => {
+          const stmt = await this.conn.prepare(sql);
+          try { return await stmt.executeNonQuery((params || []).map(db2Param)); } finally { stmt.closeSync(); }
+        });
         this.conn.commitTransactionSync();
         return out;
       } catch (e) { try { this.conn.rollbackTransactionSync(); } catch { /* connection gone */ } throw e; }
     });
   }
   async cancel() { if (this.stmt) await this.conn.cancel(this.stmt).catch(() => {}); }
-  async *stream(db, sql, batch = 2000) {
+  async *stream(db, sql, batch = 2000, { params = [], schema } = {}) {
     // a second connection so the UI stays usable during a long dump
     const conn = await load().open(this.connStr());
     try {
+      if (schema) await conn.query(`SET SCHEMA ${quoteIdent(schema, 'db2')}`);
       const stmt = await conn.prepare(sql);
-      const res = await stmt.execute([]);
+      const res = await stmt.execute(params);
       const fields = (res.getColumnMetadataSync() || []).map((m) => ({ name: m.SQL_DESC_NAME }));
+      let sent = false;
       for (;;) {
         const rows = await res.fetchN(batch, { fetchMode: 3 });
-        if (!rows.length) break;
+        if (!rows.length) { if (!sent) yield { rows, fields }; break; }
+        sent = true;
         yield { rows, fields };
       }
       res.closeSync(); stmt.closeSync();

@@ -1,10 +1,10 @@
 'use strict';
-// Copy tables (structure, data, indexes) from one connection to another, e.g. from a shared server into a
-// database on this Mac. SQL engines copy to any SQL engine (types are mapped); MongoDB copies to MongoDB.
+// Copy tables (structure, data, indexes, foreign keys) and views from one connection to another, e.g. from a shared
+// server into a database on this Mac. SQL engines copy to any SQL engine (types are mapped); MongoDB copies to MongoDB.
 //
 // Rows are streamed from the source and written in batches of multi-row INSERTs, each batch in its own
 // transaction, so memory stays flat however big the table is.
-const { quoteIdent, qualified, placeholder } = require('./lib/sqltext.cjs');
+const { quoteIdent, qualified, placeholder, maskCode } = require('./lib/sqltext.cjs');
 
 const SQL = new Set(['pg', 'mysql', 'sqlite', 'db2']);
 const MAX_PARAMS = { pg: 30000, mysql: 30000, sqlite: 30000, db2: 1000 };
@@ -99,7 +99,7 @@ function defaultClause(col, src, dst) {
   return ` DEFAULT ${col.default}`;
 }
 
-function createTableSql({ src, dst, schema, table, cols, keepDefaults = true, mapTypes = src !== dst }) {
+function createTableSql({ src, dst, schema, table, cols, keepDefaults = true, mapTypes = src !== dst, keys = [] }) {
   const q = (n) => quoteIdent(n, dst);
   const pk = cols.filter((c) => c.pk);
   const inlinePk = dst === 'sqlite' && pk.length === 1 && (pk[0].c.cat === 'int' || (src === 'sqlite' && /^integer$/i.test(pk[0].type)));
@@ -115,7 +115,14 @@ function createTableSql({ src, dst, schema, table, cols, keepDefaults = true, ma
     return s;
   });
   if (pk.length && !inlinePk) lines.push(`  PRIMARY KEY (${pk.map((c) => q(c.to)).join(', ')})`);
+  for (const k of keys) lines.push('  ' + keySql(k, dst));
   return `CREATE TABLE ${qualified(schema, table, dst)} (\n${lines.join(',\n')}\n)`;
+}
+/** k: { columns, ref_schema, ref_table, ref_columns, on_delete, on_update }, already in the target's names. */
+function keySql(k, dst) {
+  const list = (a) => a.map((c) => quoteIdent(c, dst)).join(', ');
+  const act = (word, a) => (a && !(dst === 'db2' && word === 'UPDATE') && !(dst === 'mysql' && a === 'SET DEFAULT') ? ` ON ${word} ${a}` : '');
+  return `FOREIGN KEY (${list(k.columns)}) REFERENCES ${qualified(k.ref_schema, k.ref_table, dst)} (${list(k.ref_columns)})${act('DELETE', k.on_delete)}${act('UPDATE', k.on_update)}`;
 }
 
 // ---------------- values ----------------
@@ -168,8 +175,9 @@ const sameName = (a, b, dialect) => (dialect === 'mysql' || dialect === 'sqlite'
 
 // ---------------- run ----------------
 /**
- * o: { items: [{ schema, table }], srcDb, dstDb, dstSchema ('' = same name as the source schema),
- *      ifExists: 'fail' | 'drop' | 'truncate' | 'append', structure, data, indexes, adaptCase }
+ * o: { items: [{ schema, table, kind }], srcDb, dstDb, dstSchema ('' = same name as the source schema),
+ *      ifExists: 'fail' | 'drop' | 'truncate' | 'append', structure, data, indexes, foreignKeys, adaptCase }
+ * Views (kind: 'view') need the same engine on both sides; they are created after the tables.
  */
 async function runTransfer({ src, dst, o, progress, signal }) {
   const sd = src.driver.dialect;
@@ -203,25 +211,99 @@ async function runTransfer({ src, dst, o, progress, signal }) {
     return ensured.get(schema);
   }
 
-  for (const p of plan) {
-    if (signal.aborted) break;
-    const key = `${p.schema}\u0000${p.table}`;
-    const report = (patch) => progress({ key, schema: p.schema, table: p.table, to: `${dd === 'sqlite' ? '' : p.toSchema + '.'}${p.toTable}`, ...patch });
-    report({ status: 'running', rows: 0 });
-    try {
-      const r = sd === 'mongo' ? await copyCollection(src, dst, o, p, tablesIn, (n) => report({ status: 'running', rows: n }), signal)
-        : await copyTable(src, dst, o, p, tablesIn, (n) => report({ status: 'running', rows: n }), signal, summary);
-      summary.tables++; summary.rows += r.rows;
-      report({ status: signal.aborted ? 'cancelled' : 'done', rows: r.rows, notes: r.notes });
-    } catch (e) {
-      summary.errors++;
-      report({ status: 'error', error: e.message });
+  const reporter = (p) => (patch) => progress({ key: `${p.schema}\u0000${p.table}`, schema: p.schema, table: p.table, to: `${dd === 'sqlite' ? '' : p.toSchema + '.'}${p.toTable}`, ...patch });
+  const tables = plan.filter((p) => p.kind !== 'view');
+  const views = plan.filter((p) => p.kind === 'view');
+  const withKeys = o.foreignKeys !== false && o.structure !== false && sd !== 'mongo';
+  // foreign keys of the picked tables, in the target's names; a key to a table that is not there cannot be made
+  const keysOf = async (p, notes) => {
+    if (!withKeys) return [];
+    const all = (await src.driver.relations(o.srcDb, p.schema, p.table).catch(() => [])).filter((k) => k.schema === p.schema && k.table === p.table);
+    const out = [];
+    for (const k of all) {
+      const to = tables.find((x) => x.schema === k.ref_schema && x.table === k.ref_table);
+      if (!to) { notes.push(`foreign key ${k.name} left out (${k.ref_table} was not copied)`); continue; }
+      out.push({ ...k, columns: k.columns.map((c) => nameFor(c, sd, dd, o.adaptCase)), ref_schema: to.toSchema, ref_table: to.toTable, ref_columns: k.ref_columns.map((c) => nameFor(c, sd, dd, o.adaptCase)) });
     }
-  }
+    return out;
+  };
+  const later = []; // keys are added when every table is in place, so the order of the tables does not matter
+  const sqliteKeys = dd === 'sqlite' && withKeys;
+  if (sqliteKeys) await dst.driver.query(null, 'PRAGMA foreign_keys = OFF', []); // SQLite only takes them inside CREATE TABLE
+  try {
+    for (const p of tables) {
+      if (signal.aborted) break;
+      const report = reporter(p);
+      report({ status: 'running', rows: 0 });
+      try {
+        const notes = [];
+        const keys = await keysOf(p, notes);
+        const r = sd === 'mongo' ? await copyCollection(src, dst, o, p, tablesIn, (n) => report({ status: 'running', rows: n }), signal)
+          : await copyTable(src, dst, o, p, tablesIn, (n) => report({ status: 'running', rows: n }), signal, sqliteKeys ? keys : []);
+        r.notes.unshift(...notes);
+        if (keys.length && !sqliteKeys && r.created) later.push({ p, keys, r, report });
+        summary.tables++; summary.rows += r.rows;
+        report({ status: signal.aborted ? 'cancelled' : 'done', rows: r.rows, notes: r.notes });
+      } catch (e) {
+        summary.errors++;
+        report({ status: 'error', error: e.message });
+      }
+    }
+    for (const { p, keys, r, report } of later) {
+      if (signal.aborted) break;
+      for (const k of keys) {
+        try { await dst.driver.query(o.dstDb, `ALTER TABLE ${qualified(p.toSchema, p.toTable, dd)} ADD CONSTRAINT ${quoteIdent(nameFor(k.name, sd, dd, o.adaptCase), dd)} ${keySql(k, dd)}`, []); }
+        catch (e) { r.notes.push(`foreign key ${k.name}: ${e.message}`); report({ status: 'done', rows: r.rows, notes: r.notes }); }
+      }
+    }
+    await copyViews(src, dst, o, views, tablesIn, reporter, signal, summary);
+  } finally { if (sqliteKeys) await dst.driver.query(null, 'PRAGMA foreign_keys = ON', []).catch(() => {}); }
   return { ...summary, cancelled: signal.aborted, ms: Math.round(performance.now() - t0) };
 }
 
-async function copyTable(src, dst, o, p, tablesIn, onRows, signal) {
+/** Views can depend on each other: keep trying the ones that failed as long as a round creates something. */
+async function copyViews(src, dst, o, views, tablesIn, reporter, signal, summary) {
+  if (!views.length) return;
+  const d = dst.driver.dialect;
+  let left = views;
+  let errors = new Map();
+  while (left.length && !signal.aborted) {
+    const failed = [];
+    for (const p of left) {
+      const report = reporter(p);
+      try {
+        if (src.driver.dialect !== d) throw new Error('A view can only be copied to the same kind of database.');
+        const name = qualified(p.toSchema, p.toTable, d);
+        const have = await tablesIn(p.toSchema);
+        const exists = [...have].some((n) => sameName(n, p.toTable, d));
+        if (exists && (o.ifExists === 'fail' || !o.ifExists)) throw new Error(`${p.toTable} already exists on the target.`);
+        const body = viewBody(await src.driver.ddl(o.srcDb, p.schema, p.table), d);
+        if (!body) throw new Error('Could not read the definition of this view.');
+        if (exists) await dst.driver.query(o.dstDb, `DROP VIEW ${name}`, []);
+        await dst.driver.query(o.dstDb, `CREATE VIEW ${name} AS ${renameSchema(body, p.schema, p.toSchema, d)}`, [], { schema: d === 'pg' || d === 'mysql' ? p.toSchema : undefined });
+        have.add(p.toTable);
+        summary.tables++;
+        report({ status: 'done', rows: 0, view: true });
+      } catch (e) { failed.push(p); errors.set(p, e.message); }
+    }
+    if (failed.length === left.length) break;
+    left = failed;
+  }
+  for (const p of left) { summary.errors++; reporter(p)({ status: 'error', error: errors.get(p) || 'Not copied' }); }
+}
+/** The SELECT of a CREATE VIEW statement. */
+function viewBody(ddl, d) {
+  const m = /^\s*create\b[\s\S]*?\bview\b[\s\S]*?\bas\b/i.exec(maskCode(ddl, d));
+  return m ? ddl.slice(m[0].length).trim().replace(/;[\s\S]*$/, (t) => (maskCode(t, d).slice(1).trim() ? t : '')) : null;
+}
+/** Point schema-qualified names in a view at the schema it is copied into. */
+function renameSchema(sql, from, to, d) {
+  if (from === to || d === 'sqlite') return sql;
+  const names = [quoteIdent(from, d), ...(d !== 'mysql' && /^[a-z_][a-z0-9_]*$/i.test(from) ? [from] : [])].map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return sql.replace(new RegExp(`(?<![\\w".\`])(?:${names.join('|')})(?=\\.)`, 'g'), quoteIdent(to, d));
+}
+
+async function copyTable(src, dst, o, p, tablesIn, onRows, signal, keys = []) {
   const sd = src.driver.dialect;
   const dd = dst.driver.dialect;
   const notes = [];
@@ -244,7 +326,7 @@ async function copyTable(src, dst, o, p, tablesIn, onRows, signal) {
     // they use (a custom type, a function), try again without defaults, then with plain mapped types
     const tries = sd === dd ? [{}, { keepDefaults: false }, { keepDefaults: false, mapTypes: true }] : [{}];
     for (let i = 0; i < tries.length; i++) {
-      try { await dst.driver.query(o.dstDb, createTableSql({ src: sd, dst: dd, schema: p.toSchema, table: p.toTable, cols, ...tries[i] }), []); break; }
+      try { await dst.driver.query(o.dstDb, createTableSql({ src: sd, dst: dd, schema: p.toSchema, table: p.toTable, cols, keys, ...tries[i] }), []); break; }
       catch (e) {
         if (i === tries.length - 1) throw e;
         if (i === 0) notes.push('column defaults left out (' + e.message + ')');
@@ -299,7 +381,7 @@ async function copyTable(src, dst, o, p, tablesIn, onRows, signal) {
       }
     }
   }
-  return { rows, notes };
+  return { rows, notes, created };
 }
 
 /** After copying ids in, the target's own counter has to start after the highest one. */
@@ -347,4 +429,4 @@ async function copyCollection(src, dst, o, p, tablesIn, onRows, signal) {
   return { rows, notes };
 }
 
-module.exports = { runTransfer, category, targetType, createTableSql, convert, nameFor, SQL };
+module.exports = { runTransfer, category, targetType, createTableSql, convert, nameFor, keySql, viewBody, renameSchema, SQL, MAX_PARAMS, MAX_ROWS };

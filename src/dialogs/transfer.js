@@ -17,7 +17,7 @@ export function transferDialog(pre = {}) {
   try { saved = JSON.parse(localStorage.getItem(LS) || '{}'); } catch { /* none */ }
   const st = {
     from: pre.connId || conns[0]?.id, srcDb: pre.db ?? null, to: null, dstDb: null, dstSchema: '',
-    picked: new Set(), ifExists: saved.ifExists || 'fail', structure: true, data: true, indexes: true, adaptCase: true,
+    picked: new Set(), ifExists: saved.ifExists || 'fail', structure: true, data: true, indexes: true, foreignKeys: true, adaptCase: true,
   };
   let schemaList = [];
   let objects = new Map(); // schema → objects
@@ -25,6 +25,14 @@ export function transferDialog(pre = {}) {
   const src = () => app.conn(st.from);
   const dst = () => app.conn(st.to);
   const k = (s, t) => `${s}\u0000${t}`;
+  /** Views are written in the engine's own SQL, so they can only go to the same engine. */
+  const withViews = () => { const a = src(); const b = dst(); return !!a && !!b && a.type === b.type && a.type !== 'mongo'; };
+  const listOf = (s) => (objects.get(s) || []).filter((o) => o.kind !== 'view' || withViews());
+  const pickedItems = () => schemaList.flatMap((s) => listOf(s).filter((o) => st.picked.has(k(s, o.name))).map((o) => ({ schema: s, table: o.name, kind: o.kind === 'view' ? 'view' : 'table', rows: o.rows || 0 })));
+  const countText = (items, unit) => {
+    const v = items.filter((x) => x.kind === 'view').length; const t = items.length - v;
+    return [t || !v ? `${t} ${unit}${t === 1 ? '' : 's'}` : null, v ? `${v} view${v === 1 ? '' : 's'}` : null].filter(Boolean).join(' and ');
+  };
 
   function pickTarget() {
     const s = src();
@@ -91,7 +99,7 @@ export function transferDialog(pre = {}) {
     const c = src();
     schemaList = await api.meta.schemas(c.id, st.srcDb);
     objects = new Map();
-    await Promise.all(schemaList.map(async (s) => objects.set(s, (await api.meta.objects(c.id, st.srcDb, s).catch(() => [])).filter((o) => o.kind !== 'view'))));
+    await Promise.all(schemaList.map(async (s) => objects.set(s, (await api.meta.objects(c.id, st.srcDb, s).catch(() => [])))));
     if (!st.picked.size) {
       if (pre.tables?.length) for (const t of pre.tables) st.picked.add(k(pre.schema, t));
       else if (pre.schema) for (const o of objects.get(pre.schema) || []) st.picked.add(k(pre.schema, o.name));
@@ -105,11 +113,11 @@ export function transferDialog(pre = {}) {
     const c = src();
     const q = search.value.toLowerCase();
     pick.append(h('div', { class: 'pick-tools' }, search,
-      h('button', { class: 'link', onclick: () => { for (const [s, l] of objects) for (const o of l) if (!q || o.name.toLowerCase().includes(q)) st.picked.add(k(s, o.name)); drawPick(); drawDstInfo(); } }, 'Select all'),
+      h('button', { class: 'link', onclick: () => { for (const s of schemaList) for (const o of listOf(s)) if (!q || o.name.toLowerCase().includes(q)) st.picked.add(k(s, o.name)); drawPick(); drawDstInfo(); } }, 'Select all'),
       h('button', { class: 'link', onclick: () => { st.picked.clear(); drawPick(); drawDstInfo(); } }, 'None')));
     let shown = 0;
     for (const s of schemaList) {
-      const list = (objects.get(s) || []).filter((o) => !q || o.name.toLowerCase().includes(q));
+      const list = listOf(s).filter((o) => !q || o.name.toLowerCase().includes(q));
       if (!list.length) continue;
       if (c.type !== 'sqlite' || schemaList.length > 1) {
         const all = list.every((o) => st.picked.has(k(s, o.name)));
@@ -122,19 +130,20 @@ export function transferDialog(pre = {}) {
       for (const o of list) {
         const box = h('input', { type: 'checkbox', checked: st.picked.has(k(s, o.name)) });
         box.addEventListener('change', () => { if (box.checked) st.picked.add(k(s, o.name)); else st.picked.delete(k(s, o.name)); drawPick(); drawDstInfo(); });
-        pick.append(h('label', { class: 'pick-row pick-table' }, box, icon(c.type === 'mongo' ? 'collection' : 'table'), h('span', {}, o.name), h('span', { class: 'muted' }, o.rows != null ? `≈ ${fmtNum(o.rows)}` : '')));
+        pick.append(h('label', { class: 'pick-row pick-table' }, box, icon(o.kind === 'view' ? 'view' : c.type === 'mongo' ? 'collection' : 'table'), h('span', {}, o.name), h('span', { class: 'muted' }, o.rows != null ? `≈ ${fmtNum(o.rows)}` : '')));
         shown++;
       }
     }
     if (!shown) pick.append(h('div', { class: 'muted pad' }, q ? 'No tables match' : 'No tables here'));
-    const n = st.picked.size;
-    const rows = [...st.picked].reduce((a, key) => { const [s, t] = key.split('\u0000'); const o = (objects.get(s) || []).find((x) => x.name === t); return a + (o?.rows || 0); }, 0);
-    pickInfo.textContent = `${n} ${c.type === 'mongo' ? 'collection' : 'table'}${n === 1 ? '' : 's'} picked${rows ? ` · ≈ ${fmtNum(rows)} rows` : ''}`;
+    const items = pickedItems();
+    const rows = items.reduce((n, x) => n + x.rows, 0);
+    pickInfo.textContent = `${countText(items, c.type === 'mongo' ? 'collection' : 'table')} picked${rows ? ` · ≈ ${fmtNum(rows)} rows` : ''}`;
   }
 
   async function loadTarget() {
     const c = dst();
     drawOpts();
+    if (objects.size) drawPick(); // views come and go with the target's engine
     if (!c) { drawDstInfo(); return; }
     try { localStorage.setItem(LS, JSON.stringify({ ...saved, to: c.id })); } catch { /* private */ }
     toSchemaLabel.textContent = c.type === 'sqlite' ? 'Into' : `Into ${word(c.type)}`;
@@ -156,7 +165,7 @@ export function transferDialog(pre = {}) {
     clear(toSchemaList).append(dstSchemas.map((s) => h('option', { value: s })));
     drawDstInfo();
   }
-  function srcSchemas() { return [...new Set([...st.picked].map((x) => x.split('\u0000')[0]))]; }
+  function srcSchemas() { return [...new Set(pickedItems().map((x) => x.schema))]; }
   function drawDstInfo() {
     const s = src(); const d = dst();
     clear(dstInfo);
@@ -178,12 +187,12 @@ export function transferDialog(pre = {}) {
     const s = src(); const d = dst();
     clear(opts);
     opts.append(h('div', { class: 'opt-row' }, h('span', { class: 'opt-l' }, 'If it exists'), seg('ifExists', [['fail', 'Stop'], ['drop', 'Drop and recreate'], ['truncate', 'Empty it first'], ['append', 'Add rows']])));
-    opts.append(h('div', { class: 'xfer-checks' }, check('structure', s?.type === 'mongo' ? 'Create collections' : 'Create tables'), check('data', s?.type === 'mongo' ? 'Copy documents' : 'Copy rows'), check('indexes', 'Copy indexes'),
+    opts.append(h('div', { class: 'xfer-checks' }, check('structure', s?.type === 'mongo' ? 'Create collections' : 'Create tables'), check('data', s?.type === 'mongo' ? 'Copy documents' : 'Copy rows'), check('indexes', 'Copy indexes'), s?.type === 'mongo' ? null : check('foreignKeys', 'Copy foreign keys'),
       s && d && (s.type === 'db2') !== (d.type === 'db2') ? check('adaptCase', 'Change name case for Db2', d.type === 'db2' ? '(orders → ORDERS)' : '(ORDERS → orders)') : null));
     clear(note);
     if (!s || !d) return;
-    if (s.type === d.type) note.append(icon('check'), h('span', {}, s.type === 'mongo' ? 'Documents are copied as they are, BSON types included.' : `Same engine: column types and defaults are copied as written. Foreign keys, triggers and views are not copied.`));
-    else note.append(icon('info'), h('span', {}, `${ENGINES[s.type].name} → ${ENGINES[d.type].name}: column types are mapped (e.g. ${mapExample(s.type, d.type)}). Foreign keys, triggers and views are not copied.`));
+    if (s.type === d.type) note.append(icon('check'), h('span', {}, s.type === 'mongo' ? 'Documents are copied as they are, BSON types included.' : `Same engine: column types and defaults are copied as written. Triggers are not copied.`));
+    else note.append(icon('info'), h('span', {}, `${ENGINES[s.type].name} → ${ENGINES[d.type].name}: column types are mapped (e.g. ${mapExample(s.type, d.type)}). Views and triggers are not copied.`));
   }
   function mapExample(a, b) {
     const ex = { postgres: { mysql: 'jsonb → json, bytea → longblob, timestamptz → datetime in UTC', sqlite: 'jsonb → TEXT, boolean → BOOLEAN (0/1)', db2: 'text → CLOB, jsonb → CLOB, boolean → BOOLEAN' },
@@ -196,7 +205,7 @@ export function transferDialog(pre = {}) {
   async function run() {
     const s = src(); const d = dst();
     if (!s || !d) { toast('Pick where to copy to', 'error'); return; }
-    const items = [...st.picked].map((x) => { const [schema, table] = x.split('\u0000'); return { schema, table }; });
+    const items = pickedItems().map(({ rows, ...x }) => x);
     if (!items.length) { toast('Pick at least one table', 'error'); return; }
     const target = d.type === 'sqlite' ? d.file?.split('/').pop() : `${d.name}${st.dstDb && d.type === 'postgres' ? ' / ' + st.dstDb : ''}${st.dstSchema ? ' / ' + st.dstSchema : ''}`;
     if (st.ifExists === 'drop' || st.ifExists === 'truncate') {
@@ -204,14 +213,16 @@ export function transferDialog(pre = {}) {
         message: `Tables on “${target}” with the same names as the ${items.length} picked will be ${st.ifExists === 'drop' ? 'dropped and created again' : 'emptied'} before copying. “${s.name}” is not changed.` });
       if (!ok) return;
     }
+    const unit = s.type === 'mongo' ? 'collection' : 'table';
+    const isView = new Set(items.filter((x) => x.kind === 'view').map((x) => k(x.schema, x.table)));
     runBtn.disabled = true;
     progress.style.display = '';
     const rowsEl = new Map();
-    const head = h('div', { class: 'xp-head' }, h('span', { class: 'spin' }), h('b', {}, `Copying ${items.length} ${s.type === 'mongo' ? 'collection' : 'table'}${items.length === 1 ? '' : 's'}`), h('span', { class: 'grow' }),
+    const head = h('div', { class: 'xp-head' }, h('span', { class: 'spin' }), h('b', {}, `Copying ${countText(items, unit)}`), h('span', { class: 'grow' }),
       h('button', { class: 'btn sm', onclick: () => api.transfer.cancel() }, 'Cancel'));
     const list = h('div', { class: 'xp-list' });
     for (const it of items) {
-      const el = h('div', { class: 'xp-row' }, h('span', { class: 'xp-ic muted' }, icon('table')), h('span', { class: 'xp-name' }, items.some((x) => x.schema !== it.schema) ? `${it.schema}.${it.table}` : it.table), h('span', { class: 'xp-to muted' }), h('span', { class: 'xp-rows muted' }, 'waiting'));
+      const el = h('div', { class: 'xp-row' }, h('span', { class: 'xp-ic muted' }, icon(it.kind === 'view' ? 'view' : 'table')), h('span', { class: 'xp-name' }, items.some((x) => x.schema !== it.schema) ? `${it.schema}.${it.table}` : it.table), h('span', { class: 'xp-to muted' }), h('span', { class: 'xp-rows muted' }, 'waiting'));
       rowsEl.set(`${it.schema}\u0000${it.table}`, el);
       list.append(el);
     }
@@ -223,14 +234,14 @@ export function transferDialog(pre = {}) {
       el.className = 'xp-row ' + e.status;
       clear(ic).append(e.status === 'running' ? h('span', { class: 'spin' }) : icon(e.status === 'done' ? 'check' : e.status === 'error' ? 'warning' : 'x'));
       to.textContent = e.to ? `→ ${e.to}` : '';
-      rows.textContent = e.status === 'error' ? '' : `${fmtNum(e.rows || 0)} rows`;
+      rows.textContent = e.status === 'error' ? '' : isView.has(e.key) ? 'view' : `${fmtNum(e.rows || 0)} rows`;
       el.querySelector('.xp-msg')?.remove();
       if (e.error || e.notes?.length) el.append(h('div', { class: 'xp-msg' + (e.error ? ' err-text' : ' muted') }, e.error || e.notes.join(' · ')));
       if (e.status === 'running') el.scrollIntoView({ block: 'nearest' });
     });
     try {
-      const r = await api.transfer.run({ from: s.id, to: d.id, srcDb: st.srcDb, dstDb: st.dstDb, dstSchema: d.type === 'sqlite' ? '' : st.dstSchema, items, ifExists: st.ifExists, structure: st.structure, data: st.data, indexes: st.indexes, adaptCase: st.adaptCase });
-      clear(head).append(icon(r.errors ? 'warning' : 'check'), h('b', {}, r.cancelled ? 'Cancelled' : r.errors ? `${r.tables} copied, ${r.errors} failed` : `Copied ${r.tables} ${s.type === 'mongo' ? 'collection' : 'table'}${r.tables === 1 ? '' : 's'}`),
+      const r = await api.transfer.run({ from: s.id, to: d.id, srcDb: st.srcDb, dstDb: st.dstDb, dstSchema: d.type === 'sqlite' ? '' : st.dstSchema, items, ifExists: st.ifExists, structure: st.structure, data: st.data, indexes: st.indexes, foreignKeys: st.foreignKeys, adaptCase: st.adaptCase });
+      clear(head).append(icon(r.errors ? 'warning' : 'check'), h('b', {}, r.cancelled ? 'Cancelled' : r.errors ? `${r.tables} copied, ${r.errors} failed` : `Copied ${countText(items, unit)}`),
         h('span', { class: 'muted' }, `${fmtNum(r.rows)} rows · ${(r.ms / 1000).toFixed(1)} s`), h('span', { class: 'grow' }),
         h('button', { class: 'btn sm', onclick: () => { m.close(); app.emit('reveal-connection', d.id); } }, icon('database'), `Show in ${d.name}`));
       head.className = 'xp-head ' + (r.errors ? 'warn' : 'ok');

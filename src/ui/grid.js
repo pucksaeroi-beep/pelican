@@ -1,6 +1,7 @@
-// The result grid: virtual rows (fast with tens of thousands of rows), resizable columns, sorting,
-// a filter popover per column (distinct values with counts + a condition), cell selection, copy,
-// and a record panel that shows the current row vertically.
+// The result grid: only the rows and columns on screen exist in the page, so a table with 200 columns or a result
+// with tens of thousands of rows scrolls smoothly. Resizable columns, sorting, a filter popover per column (distinct
+// values with counts + a condition), cell selection with totals, find, copy and paste, links along foreign keys, and
+// a record panel that shows the current row vertically.
 //
 // mode 'server': sorting / filtering are handed to the owner (onQuery), who reloads rows from the database.
 // mode 'local' : everything happens on the rows already loaded.
@@ -12,7 +13,9 @@ import { h, icon, clear, fmtNum } from './h.js';
 import { contextMenu, popover, toast } from './overlay.js';
 
 const ROW_H = 26;
-const OVERSCAN = 12;
+const RN_W = 52; // the row-number column
+const OVER_Y = 8; // rows kept above and below what is visible
+const OVER_X = 200; // pixels of columns kept left and right
 const NUM_TYPES = /^(int|integer|int2|int4|int8|smallint|bigint|tinyint|mediumint|serial|bigserial|numeric|decimal|float|float4|float8|double|real|money|long|longlong|short|tiny|int24|newdecimal|number|decfloat|oid)/i;
 const OPS = [['eq', '='], ['ne', '≠'], ['gt', '>'], ['gte', '≥'], ['lt', '<'], ['lte', '≤'], ['contains', 'contains'], ['starts', 'starts with'], ['null', 'is NULL'], ['notnull', 'is not NULL']];
 
@@ -33,26 +36,25 @@ export function display(v) {
 }
 
 export class Grid {
-  constructor({ mode = 'local', onQuery, loadDistinct, onOpenRow, tableName, dialect, emptyText = 'No rows', edit } = {}) {
-    this.edit = edit;
-    this.onOpenRow = onOpenRow;
+  constructor({ mode = 'local', onQuery, loadDistinct, onOpenRow, onEnd, onSelect, onFollow, extraMenu, tableName, dialect, emptyText = 'No rows', edit } = {}) {
+    Object.assign(this, { edit, onOpenRow, onEnd, onSelect, onFollow, extraMenu, mode, onQuery, loadDistinct, tableName, dialect, emptyText });
     this.changes = new Map(); // row index → Map(column index → new value)
     this.deleted = new Set(); // row indexes marked for deletion
     this.added = new Set(); // row indexes of rows added in the grid
-    this.mode = mode;
-    this.onQuery = onQuery;
-    this.loadDistinct = loadDistinct;
-    this.tableName = tableName;
-    this.dialect = dialect;
-    this.emptyText = emptyText;
     this.columns = [];
+    this.kinds = []; // per column: 'num' | 'json' | ''
+    this.links = new Map(); // column name → the foreign key it belongs to
     this.rows = [];
     this.view = []; // indexes into rows (local filter / sort)
     this.order = [];
     this.filters = [];
     this.widths = [];
+    this.x = [RN_W]; // left edge of every column, plus the right edge of the last one
     this.sel = null; // { r, c, r2, c2 } in view coordinates
     this.recordOpen = false;
+    this.live = new Map(); // view row → its element
+    this.pool = []; // row elements to use again
+    this.a = this.b = this.ca = this.cb = 0; // rows and columns that exist now
 
     this.el = h('div', { class: 'grid', tabindex: '0' });
     this.scroller = h('div', { class: 'g-scroll' });
@@ -62,9 +64,10 @@ export class Grid {
     this.record = h('div', { class: 'g-record' });
     this.scroller.append(this.head, this.body);
     this.el.append(this.scroller, this.empty, this.record);
-    this.scroller.addEventListener('scroll', () => this.schedule(), { passive: true });
+    this.scroller.addEventListener('scroll', () => { this.scrolled = true; this.schedule(); }, { passive: true });
     new ResizeObserver(() => this.schedule()).observe(this.scroller);
     this.el.addEventListener('keydown', (e) => this.key(e));
+    this.el.addEventListener('paste', (e) => this.paste(e));
     this.body.addEventListener('mousedown', (e) => this.mouse(e));
     this.body.addEventListener('dblclick', (e) => {
       const p = this.cellAt(e);
@@ -72,24 +75,39 @@ export class Grid {
       if (p.c < 0) { this.toggleRecord(true); return; }
       if (this.onOpenRow) { this.onOpenRow(this.rows[this.view[p.r]]); return; }
       this.sel = { r: p.r, c: p.c, r2: p.r, c2: p.c };
-      if (this.edit) this.startEdit(p.r, p.c); else this.toggleRecord(true);
+      if (this.edit && !this.edit.why?.()) this.startEdit(p.r, p.c); else this.toggleRecord(true);
     });
     this.body.addEventListener('contextmenu', (e) => this.cellMenu(e));
+    this.head.addEventListener('click', (e) => this.headClick(e));
+    this.head.addEventListener('contextmenu', (e) => { const c = e.target.closest('.g-hcell')?.col; if (c != null) this.headMenu(e, c); });
+    this.head.addEventListener('dblclick', (e) => { const c = e.target.closest('.g-rsz')?.parentElement.col; if (c != null) { e.stopPropagation(); this.fit(c); } });
+    this.head.addEventListener('pointerdown', (e) => { const z = e.target.closest('.g-rsz'); if (z) this.resize(e, z); });
   }
 
   setData({ columns, rows }, { keepState = false } = {}) {
     const sameCols = keepState && this.columns.length === columns.length && this.columns.every((c, i) => c.name === columns[i].name);
     this.cancelEdit();
     this.columns = columns;
+    this.kinds = columns.map((c) => (NUM_TYPES.test(c.type || '') ? 'num' : /json|object|array/i.test(c.type || 'json') ? 'json' : ''));
     this.rows = rows;
     this.changes.clear(); this.deleted.clear(); this.added.clear();
     if (!sameCols) { this.widths = this.measure(); if (!keepState) { this.order = []; this.filters = []; } this.sel = null; }
+    else if (this.sel && (this.sel.r >= rows.length || this.sel.r2 >= rows.length)) this.sel = null;
     this.recompute();
     this.renderHead();
     this.render(true);
+    if (this.q) this.find(this.q, true);
+    this.refreshRecord(true);
+    this.selected_();
   }
-  appendRows(rows) { this.rows.push(...rows); this.recompute(); this.render(true); }
+  appendRows(rows) { for (const r of rows) this.rows.push(r); this.recompute(); this.render(true); if (this.q) this.find(this.q, true); }
   setState({ order, filters }) { if (order) this.order = order; if (filters) this.filters = filters; this.renderHead(); }
+  /** Foreign keys of the table: their cells link to the row they point at. */
+  setLinks(keys) {
+    this.links = new Map();
+    for (const k of keys) for (const c of k.columns) if (!this.links.has(c) || k.columns.length < this.links.get(c).columns.length) this.links.set(c, k);
+    this.renderHead(); this.render(true); this.refreshRecord(true);
+  }
 
   measure() {
     const sample = this.rows.slice(0, 120);
@@ -99,6 +117,7 @@ export class Grid {
       return Math.min(Math.round(w), 380);
     });
   }
+  fit(c) { this.widths[c] = this.measure()[c]; this.renderHead(); this.render(true); }
 
   recompute() {
     let idx = this.rows.map((_, i) => i);
@@ -108,55 +127,93 @@ export class Grid {
         if (ci < 0) continue;
         idx = idx.filter((i) => matchLocal(this.rows[i][ci], f));
       }
-      if (this.order.length) {
-        const keys = this.order.map((o) => ({ ci: this.columns.findIndex((c) => c.name === o.col), dir: o.dir === 'desc' ? -1 : 1 })).filter((k) => k.ci >= 0);
-        idx.sort((a, b) => { for (const k of keys) { const d = cmp(this.rows[a][k.ci], this.rows[b][k.ci]); if (d) return d * k.dir; } return a - b; });
+      const by = this.order.map((o) => ({ ci: this.columns.findIndex((c) => c.name === o.col), dir: o.dir === 'desc' ? -1 : 1 })).filter((k) => k.ci >= 0);
+      if (by.length) {
+        for (const k of by) { k.v = new Array(this.rows.length); for (const i of idx) k.v[i] = sortKey(this.rows[i][k.ci]); }
+        idx.sort((a, b) => { for (const k of by) { const d = cmpKeys(k.v[a], k.v[b]); if (d) return d * k.dir; } return a - b; });
       }
     }
     this.view = idx;
   }
 
   // ---------- header ----------
+  /** Column positions; call after widths change. */
+  layout() {
+    const n = this.widths.length;
+    this.x = new Array(n + 1);
+    this.x[0] = RN_W;
+    for (let i = 0; i < n; i++) this.x[i + 1] = this.x[i] + this.widths[i];
+    this.total = this.x[n];
+    this.head.style.width = this.body.style.width = this.total + 'px';
+  }
+  colAt(px) { // the column under a horizontal position in the content
+    let lo = 0; let hi = this.columns.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (this.x[m + 1] > px) hi = m; else lo = m + 1; }
+    return lo;
+  }
   renderHead() {
-    clear(this.head);
-    const total = this.widths.reduce((a, b) => a + b, 0) + 52;
-    this.head.style.width = this.body.style.width = total + 'px';
-    this.head.append(h('div', { class: 'g-hcell g-rn', title: 'Select all', onclick: () => { this.sel = { r: 0, c: 0, r2: this.view.length - 1, c2: this.columns.length - 1 }; this.render(true); } }));
-    this.columns.forEach((c, i) => {
-      const sort = this.order.findIndex((o) => o.col === c.name);
-      const filtered = this.filters.some((f) => f.col === c.name);
-      const fbtn = h('button', { class: 'g-fbtn' + (filtered ? ' on' : ''), title: 'Filter this column', onclick: (e) => { e.stopPropagation(); this.filterPopover(i, fbtn); } }, icon(filtered ? 'filterOn' : 'filter'));
-      const cell = h('div', { class: 'g-hcell' + (sort >= 0 ? ' sorted' : ''), style: { width: this.widths[i] + 'px' }, title: `${c.name}${c.type ? ' · ' + c.type : ''}\nClick to sort, ⇧-click to add a sort` },
-        icon(typeIcon(c.type), 'g-tic'),
-        h('span', { class: 'g-hname' }, c.name),
-        sort >= 0 ? h('span', { class: 'g-sort' }, icon(this.order[sort].dir === 'desc' ? 'sortDesc' : 'sortAsc'), this.order.length > 1 ? String(sort + 1) : null) : null,
-        fbtn,
-        h('div', { class: 'g-rsz' }));
-      cell.addEventListener('click', (e) => { if (!e.target.closest('.g-rsz')) this.toggleSort(c.name, e.shiftKey); });
-      cell.addEventListener('contextmenu', (e) => contextMenu(e, [
-        { label: 'Sort ascending', icon: 'sortAsc', onClick: () => this.applySort([{ col: c.name, dir: 'asc' }]) },
-        { label: 'Sort descending', icon: 'sortDesc', onClick: () => this.applySort([{ col: c.name, dir: 'desc' }]) },
-        { label: 'Filter…', icon: 'filter', onClick: () => this.filterPopover(i, fbtn) },
-        filtered ? { label: 'Clear filter', onClick: () => this.applyFilters(this.filters.filter((f) => f.col !== c.name)) } : null,
-        '-',
-        { label: 'Copy column name', icon: 'copy', onClick: () => copy(c.name) },
-        { label: 'Copy column values', onClick: () => copy(this.view.map((r) => display(this.rows[r][i]) ?? '').join('\n')) },
-        { label: 'Fit width', onClick: () => { this.widths[i] = this.measure()[i]; this.renderHead(); this.render(true); } },
-      ]));
-      const rsz = cell.querySelector('.g-rsz');
-      rsz.addEventListener('pointerdown', (e) => {
-        e.preventDefault(); e.stopPropagation();
-        const x0 = e.clientX; const w0 = this.widths[i];
-        rsz.setPointerCapture(e.pointerId);
-        document.body.classList.add('resizing-x');
-        const mv = (ev) => { this.widths[i] = Math.max(48, w0 + ev.clientX - x0); cell.style.width = this.widths[i] + 'px'; this.render(true); this.head.style.width = this.body.style.width = this.widths.reduce((a, b) => a + b, 0) + 52 + 'px'; };
-        const up = () => { rsz.removeEventListener('pointermove', mv); rsz.removeEventListener('pointerup', up); document.body.classList.remove('resizing-x'); };
-        rsz.addEventListener('pointermove', mv);
-        rsz.addEventListener('pointerup', up);
-      });
-      rsz.addEventListener('dblclick', (e) => { e.stopPropagation(); this.widths[i] = this.measure()[i]; this.renderHead(); this.render(true); });
-      this.head.append(cell);
-    });
+    this.layout();
+    this.heads = new Map();
+    this.placeHead(true);
+  }
+  placeHead(force) {
+    if (!this.columns.length) { clear(this.head); return; }
+    if (force) this.columnsInView();
+    const cells = [];
+    for (let i = this.ca; i < this.cb; i++) { let el = this.heads.get(i); if (!el) this.heads.set(i, (el = this.headCell(i))); cells.push(el); }
+    this.corner ||= h('div', { class: 'g-hcell g-rn', title: 'Select all' });
+    this.headPad ||= h('div', { class: 'g-pad' });
+    this.headPad.style.width = this.x[this.ca] - RN_W + 'px';
+    this.head.replaceChildren(this.corner, this.headPad, ...cells);
+  }
+  headCell(i) {
+    const c = this.columns[i];
+    const sort = this.order.findIndex((o) => o.col === c.name);
+    const filtered = this.filters.some((f) => f.col === c.name);
+    const fk = this.links.get(c.name);
+    const el = h('div', { class: 'g-hcell' + (sort >= 0 ? ' sorted' : ''), style: { width: this.widths[i] + 'px' }, title: `${c.name}${c.type ? ' · ' + c.type : ''}${fk ? `\n→ ${fk.ref_table}.${fk.ref_columns[fk.columns.indexOf(c.name)]}` : ''}\nClick to sort, ⇧-click to add a sort` },
+      icon(fk ? 'link' : typeIcon(c.type), 'g-tic'),
+      h('span', { class: 'g-hname' }, c.name),
+      sort >= 0 ? h('span', { class: 'g-sort' }, icon(this.order[sort].dir === 'desc' ? 'sortDesc' : 'sortAsc'), this.order.length > 1 ? String(sort + 1) : null) : null,
+      h('button', { class: 'g-fbtn' + (filtered ? ' on' : ''), title: 'Filter this column' }, icon(filtered ? 'filterOn' : 'filter')),
+      h('div', { class: 'g-rsz' }));
+    el.col = i;
+    return el;
+  }
+  headClick(e) {
+    if (e.target.closest('.g-rsz')) return;
+    const el = e.target.closest('.g-hcell');
+    if (!el) return;
+    if (el === this.corner) { this.selectAll(); return; }
+    const f = e.target.closest('.g-fbtn');
+    if (f) { this.filterPopover(el.col, f); return; }
+    this.toggleSort(this.columns[el.col].name, e.shiftKey);
+  }
+  headMenu(e, i) {
+    const c = this.columns[i];
+    const anchor = e.target.closest('.g-hcell').querySelector('.g-fbtn');
+    contextMenu(e, [
+      { label: 'Sort ascending', icon: 'sortAsc', onClick: () => this.applySort([{ col: c.name, dir: 'asc' }]) },
+      { label: 'Sort descending', icon: 'sortDesc', onClick: () => this.applySort([{ col: c.name, dir: 'desc' }]) },
+      { label: 'Filter…', icon: 'filter', onClick: () => this.filterPopover(i, anchor) },
+      this.filters.some((f) => f.col === c.name) ? { label: 'Clear filter', onClick: () => this.applyFilters(this.filters.filter((f) => f.col !== c.name)) } : null,
+      '-',
+      { label: 'Select column', onClick: () => { this.sel = { r: 0, c: i, r2: this.view.length - 1, c2: i }; this.selectionChanged(); this.el.focus({ preventScroll: true }); } },
+      { label: 'Copy column name', icon: 'copy', onClick: () => copy(c.name) },
+      { label: 'Copy column values', onClick: () => copy(this.view.map((r) => display(this.rows[r][i]) ?? '').join('\n')) },
+      { label: 'Fit width', onClick: () => this.fit(i) },
+    ]);
+  }
+  resize(e, z) {
+    e.preventDefault(); e.stopPropagation();
+    const i = z.parentElement.col;
+    const x0 = e.clientX; const w0 = this.widths[i];
+    z.setPointerCapture(e.pointerId);
+    document.body.classList.add('resizing-x');
+    const mv = (ev) => { this.widths[i] = Math.max(48, w0 + ev.clientX - x0); z.parentElement.style.width = this.widths[i] + 'px'; this.layout(); this.render(true); };
+    const up = () => { z.removeEventListener('pointermove', mv); z.removeEventListener('pointerup', up); document.body.classList.remove('resizing-x'); this.placeHead(true); };
+    z.addEventListener('pointermove', mv);
+    z.addEventListener('pointerup', up);
   }
   toggleSort(col, add) {
     const cur = this.order.find((o) => o.col === col);
@@ -243,84 +300,163 @@ export class Grid {
   }
 
   // ---------- body ----------
-  schedule() { if (!this.raf) this.raf = requestAnimationFrame(() => { this.raf = 0; this.render(); }); }
+  schedule() { this.raf ||= requestAnimationFrame(() => { this.raf = 0; this.render(); }); }
+  /** Which columns are on screen (plus a margin). Returns true when that changed. */
+  columnsInView() {
+    const sl = this.scroller.scrollLeft; const w = this.scroller.clientWidth || 1200;
+    const n = this.columns.length;
+    const ca = Math.min(this.colAt(sl + RN_W - OVER_X), Math.max(0, n - 1)); const cb = Math.min(n, this.colAt(sl + w + OVER_X) + 1);
+    const moved = ca !== this.ca || cb !== this.cb;
+    this.ca = ca; this.cb = cb;
+    return moved;
+  }
+  /** Draw what is on screen. force: the data, selection or widths changed; otherwise only a scroll happened. */
   render(force) {
     const n = this.view.length;
-    this.body.style.height = n * ROW_H + 'px';
-    this.empty.textContent = n ? '' : this.rows.length ? 'No rows match the filters' : this.emptyText;
-    this.empty.style.display = n || !this.columns.length ? 'none' : '';
-    const top = this.scroller.scrollTop;
-    const hgt = this.scroller.clientHeight || 600;
-    const a = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
-    const b = Math.min(n, Math.ceil((top + hgt) / ROW_H) + OVERSCAN);
-    if (!force && a === this.ra && b === this.rb) return;
-    this.ra = a; this.rb = b;
-    const frag = document.createDocumentFragment();
-    const s = this.sel && norm(this.sel);
-    for (let r = a; r < b; r++) {
-      const ri = this.view[r];
-      const row = this.rows[ri];
-      const rowEl = h('div', { class: 'g-row' + (r % 2 ? ' odd' : '') + (s && r >= s.r && r <= s.r2 ? ' sel' : ''), style: { top: r * ROW_H + 'px' } });
-      rowEl.append(h('div', { class: 'g-cell g-rn' }, String(r + 1)));
-      if (this.deleted.has(ri)) rowEl.classList.add('deleted');
-      if (this.added.has(ri)) rowEl.classList.add('added');
-      const ch = this.changes.get(ri);
-      for (let c = 0; c < this.columns.length; c++) {
-        const v = ch && ch.has(c) ? ch.get(c) : row[c];
-        const cls = ['g-cell'];
-        if (ch && ch.has(c)) cls.push('edited');
-        let text;
-        if (v === null) { cls.push('null'); text = 'NULL'; } else if (v === undefined) { cls.push('undef'); text = this.added.has(ri) ? 'default' : ''; } else {
-          text = typeof v === 'object' ? JSON.stringify(v) : String(v);
-          if (typeof v === 'number' || NUM_TYPES.test(this.columns[c].type || '')) cls.push('num');
-          else if (typeof v === 'boolean') cls.push('bool');
-          else if (text.length && (text[0] === '{' || text[0] === '[') && /json|object|array|braces/.test(this.columns[c].type || 'json')) cls.push('json');
-          if (text.length > 300) text = text.slice(0, 300) + '…';
-        }
-        if (s && r >= s.r && r <= s.r2 && c >= s.c && c <= s.c2) cls.push(r === this.sel.r && c === this.sel.c ? 'cur' : 'in');
-        rowEl.append(h('div', { class: cls.join(' '), style: { width: this.widths[c] + 'px' }, dataset: { c } }, text));
-      }
-      frag.append(rowEl);
+    const s = this.scroller;
+    if (force) {
+      this.body.style.height = n * ROW_H + 'px';
+      this.empty.textContent = n ? '' : this.rows.length ? 'No rows match the filters' : this.emptyText;
+      this.empty.style.display = n || !this.columns.length ? 'none' : '';
     }
-    clear(this.body).append(frag);
-    if (this.recordOpen) this.renderRecord();
+    const top = s.scrollTop;
+    const a = Math.min(Math.max(0, Math.floor(top / ROW_H) - OVER_Y), n);
+    const b = Math.min(n, Math.ceil((top + (s.clientHeight || 600)) / ROW_H) + OVER_Y);
+    const cols = this.columnsInView();
+    if (cols) this.placeHead();
+    if (!force && !cols && a === this.a && b === this.b) return;
+    this.sn = this.sel && norm(this.sel);
+    for (const [r, el] of this.live) if (r < a || r >= b) { this.live.delete(r); this.pool.push(el); }
+    const fresh = [];
+    for (let r = a; r < b; r++) {
+      let el = this.live.get(r);
+      if (el && !force && !cols) continue;
+      if (!el) { el = this.pool.pop(); if (!el) fresh.push(el = this.makeRow()); this.live.set(r, el); }
+      this.fill(el, r);
+    }
+    if (fresh.length) this.body.append(...fresh);
+    for (const el of this.pool.splice(0)) el.remove(); // not needed at this window size
+    this.a = a; this.b = b;
+    if (this.scrolled && this.onEnd && b === n && n) { this.scrolled = false; this.onEnd(); }
   }
-  cellAt(e) {
-    const rect = this.body.getBoundingClientRect();
-    const r = Math.floor((e.clientY - rect.top) / ROW_H);
-    const cell = e.target.closest('.g-cell');
-    if (!cell || r < 0 || r >= this.view.length) return null;
-    if (cell.classList.contains('g-rn')) return { r, c: -1 };
-    return { r, c: +cell.dataset.c };
+  makeRow() {
+    const el = document.createElement('div');
+    el.rn = document.createElement('div'); el.rn.className = 'g-cell g-rn'; el.rn.textContent = ' ';
+    el.pad = document.createElement('div'); el.pad.className = 'g-pad';
+    el.append(el.rn, el.pad);
+    el.cells = [];
+    return el;
+  }
+  /** Show view row r in a row element. Only what differs from what the element shows already is written to the page. */
+  fill(el, r) {
+    const ri = this.view[r];
+    const row = this.rows[ri];
+    const { ca, cb, sn, widths, kinds } = this;
+    const added = this.added.has(ri);
+    const inRow = sn && r >= sn.r && r <= sn.r2;
+    const cls = 'g-row' + (r & 1 ? ' odd' : '') + (inRow ? ' sel' : '') + (this.deleted.has(ri) ? ' deleted' : '') + (added ? ' added' : '');
+    if (el.cls !== cls) el.className = el.cls = cls;
+    if (el.at !== r) { el.at = r; el.style.top = r * ROW_H + 'px'; el.rn.firstChild.data = String(r + 1); }
+    const pad = this.x[ca] - RN_W;
+    if (el.padW !== pad) { el.padW = pad; el.pad.style.width = pad + 'px'; }
+    if (el.w !== this.total) { el.w = this.total; el.style.width = this.total + 'px'; }
+    const ch = this.changes.get(ri);
+    const { cells } = el;
+    while (cells.length > cb - ca) cells.pop().remove();
+    for (let c = ca, k = 0; c < cb; c++, k++) {
+      let cell = cells[k];
+      if (!cell) { cell = document.createElement('div'); cell.append(''); cells.push(cell); el.append(cell); }
+      const edited = ch !== undefined && ch.has(c);
+      const v = edited ? ch.get(c) : row[c];
+      let cc = 'g-cell'; let text;
+      if (v === null) { cc += ' null'; text = 'NULL'; if (kinds[c] === 'num') cc += ' num'; } else if (v === undefined) { cc += ' undef'; text = added ? 'default' : ''; } else {
+        text = typeof v === 'string' ? v : typeof v === 'object' ? JSON.stringify(v) : String(v);
+        if (kinds[c] === 'num' || typeof v === 'number') cc += ' num';
+        else if (typeof v === 'boolean') cc += ' bool';
+        else if (kinds[c] === 'json' && (text[0] === '{' || text[0] === '[')) cc += ' json';
+        if (text.length > 300) text = text.slice(0, 300) + '…';
+        if (this.links.size && this.links.has(this.columns[c].name)) cc += ' fk';
+      }
+      if (edited) cc += ' edited';
+      if (inRow && c >= sn.c && c <= sn.c2) cc += r === this.sel.r && c === this.sel.c ? ' cur' : ' in';
+      if (this.hits && this.hits.has(r * 16384 + c)) cc += this.hit === r * 16384 + c ? ' hit now' : ' hit';
+      if (cell.cls !== cc) cell.className = cell.cls = cc;
+      if (cell.txt !== text) cell.firstChild.data = cell.txt = text;
+      if (cell.w !== widths[c]) { cell.w = widths[c]; cell.style.width = widths[c] + 'px'; }
+    }
+  }
+  /** The cell under the pointer; c = -1 on the row number. clamp: the nearest cell while dragging outside. */
+  cellAt(e, clamp) {
+    const box = this.body.getBoundingClientRect();
+    const view = this.scroller.getBoundingClientRect();
+    let r = Math.floor((e.clientY - box.top) / ROW_H);
+    let c = e.clientX - view.left < RN_W && !clamp ? -1 : this.colAt(e.clientX - box.left);
+    if (clamp) { r = Math.max(0, Math.min(this.view.length - 1, r)); c = Math.max(0, Math.min(this.columns.length - 1, c)); }
+    return r < 0 || r >= this.view.length || c >= this.columns.length ? null : { r, c };
   }
   mouse(e) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.target.closest('.g-editor')) return;
     const p = this.cellAt(e);
     if (!p) return;
     this.el.focus({ preventScroll: true });
-    if (p.c === -1) { // row number: select the whole row
-      this.sel = e.shiftKey && this.sel ? { ...this.sel, r2: p.r, c: 0, c2: this.columns.length - 1 } : { r: p.r, c: 0, r2: p.r, c2: this.columns.length - 1 };
-    } else if (e.shiftKey && this.sel) this.sel = { ...this.sel, r2: p.r, c2: p.c };
+    if (p.c >= 0 && this.onFollow && this.links.has(this.columns[p.c].name) && display(this.value(this.view[p.r], p.c)) !== null) {
+      // the arrow in a foreign-key cell (right end, or left end of a right-aligned number), or ⌘-click anywhere in it
+      const x = e.clientX - this.body.getBoundingClientRect().left - this.x[p.c];
+      if (e.metaKey || (this.kinds[p.c] === 'num' ? x < 20 : x > this.widths[p.c] - 20)) { this.onFollow(this.links.get(this.columns[p.c].name), this.view[p.r]); return; }
+    }
+    const last = this.columns.length - 1;
+    if (p.c === -1) this.sel = e.shiftKey && this.sel ? { ...this.sel, r2: p.r, c: 0, c2: last } : { r: p.r, c: 0, r2: p.r, c2: last }; // row number: the whole row
+    else if (e.shiftKey && this.sel) this.sel = { ...this.sel, r2: p.r, c2: p.c };
     else this.sel = { r: p.r, c: p.c, r2: p.r, c2: p.c };
-    this.render(true);
+    this.selectionChanged();
+    let at = e; let timer = 0;
+    const extend = () => { const q = this.cellAt(at, true); if (q.r !== this.sel.r2 || (p.c >= 0 && q.c !== this.sel.c2)) { this.sel = { ...this.sel, r2: q.r, c2: p.c < 0 ? last : q.c }; this.selectionChanged(); } };
     const move = (ev) => {
-      const q = this.cellAt(ev);
-      if (q && q.c >= 0 && (q.r !== this.sel.r2 || q.c !== this.sel.c2)) { this.sel = { ...this.sel, r2: q.r, c2: q.c }; this.render(true); }
+      at = ev;
+      extend();
+      const v = this.scroller.getBoundingClientRect();
+      const dy = ev.clientY > v.bottom ? 1 : ev.clientY < v.top + 28 ? -1 : 0; const dx = ev.clientX > v.right ? 1 : ev.clientX < v.left ? -1 : 0;
+      clearInterval(timer); timer = 0;
+      if (dx || dy) timer = setInterval(() => { this.scroller.scrollTop += dy * ROW_H * 2; this.scroller.scrollLeft += dx * 40; extend(); }, 40); // dragging past the edge scrolls
     };
-    const up = () => { this.body.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
-    this.body.addEventListener('mousemove', move);
+    const up = () => { clearInterval(timer); window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', up);
+  }
+  selectAll() { if (this.view.length) { this.sel = { r: 0, c: 0, r2: this.view.length - 1, c2: this.columns.length - 1 }; this.selectionChanged(); } }
+  selectionChanged() { this.render(true); this.refreshRecord(); this.selected_(); }
+  /** Totals of the selected cells for the footer, worked out once the selection rests. */
+  selected_() {
+    if (!this.onSelect || this.selT) return;
+    this.selT = setTimeout(() => {
+      this.selT = 0;
+      const n = this.sel && norm(this.sel);
+      const cells = n ? (n.r2 - n.r + 1) * (n.c2 - n.c + 1) : 0;
+      if (cells < 2 || cells > 500000) { this.onSelect(cells > 1 ? { cells } : null); return; }
+      let sum = 0; let nums = 0; let min = Infinity; let max = -Infinity;
+      for (let c = n.c; c <= n.c2; c++) {
+        for (let r = n.r; r <= n.r2; r++) {
+          const v = this.value(this.view[r], c);
+          if (v === null || v === undefined || (typeof v !== 'number' && this.kinds[c] !== 'num')) continue;
+          const x = Number(v);
+          if (Number.isNaN(x)) continue;
+          nums++; sum += x; if (x < min) min = x; if (x > max) max = x;
+        }
+      }
+      this.onSelect({ cells, nums, sum, min, max, avg: nums ? sum / nums : null });
+    }, 60);
   }
   key(e) {
     if (e.target !== this.el) return;
     const mod = e.metaKey || e.ctrlKey;
     if (mod && e.key === 'c') { e.preventDefault(); this.copySelection('tsv'); return; }
-    if (mod && e.key === 'a') { e.preventDefault(); this.sel = { r: 0, c: 0, r2: this.view.length - 1, c2: this.columns.length - 1 }; this.render(true); return; }
+    if (mod && e.key === 'a') { e.preventDefault(); this.selectAll(); return; }
     if (mod && e.key === 's' && this.edit) { e.preventDefault(); this.edit.onSave?.(); return; }
-    if (!this.sel) return;
+    if (e.key === 'Escape' && this.findBar) { this.closeFind(); return; }
+    if (!this.sel) { if (/^Arrow/.test(e.key) && this.view.length) { e.preventDefault(); this.sel = { r: 0, c: 0, r2: 0, c2: 0 }; this.selectionChanged(); } return; }
     if (this.edit) {
       const n = norm(this.sel);
-      if (e.key === 'F2' || (e.key === 'Enter' && !e.shiftKey && !mod)) { e.preventDefault(); this.startEdit(this.sel.r, this.sel.c); return; }
+      if (e.key === 'F2' || (e.key === 'Enter' && !e.shiftKey && !mod && !this.edit.why?.())) { e.preventDefault(); this.startEdit(this.sel.r, this.sel.c); return; }
       if (mod && (e.key === 'Backspace' || e.key === 'Delete')) { e.preventDefault(); this.deleteRows(); return; }
       if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); this.setSelected(null); return; }
       if (mod && e.key === 'd') { e.preventDefault(); this.duplicateRow(n.r); return; }
@@ -328,7 +464,8 @@ export class Grid {
       if (e.key.length === 1 && !mod && !e.altKey && e.key !== ' ') { e.preventDefault(); this.startEdit(this.sel.r, this.sel.c, { text: e.key }); return; }
       if (e.key === ' ' || (e.key === 'Enter' && e.shiftKey)) { e.preventDefault(); this.toggleRecord(); return; }
     }
-    const mv = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1], PageDown: [20, 0], PageUp: [-20, 0], Home: [0, -1e9], End: [0, 1e9] }[e.key];
+    const page = Math.max(1, Math.floor(this.scroller.clientHeight / ROW_H) - 2);
+    const mv = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1], PageDown: [page, 0], PageUp: [-page, 0], Home: [0, -1e9], End: [0, 1e9] }[e.key];
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.toggleRecord(); return; }
     if (e.key === 'Escape' && this.recordOpen) { this.toggleRecord(false); return; }
     if (!mv) return;
@@ -338,16 +475,62 @@ export class Grid {
     const c2 = clamp((e.shiftKey ? this.sel.c2 : this.sel.c) + (mod && mv[1] ? mv[1] * 1e9 : mv[1]), this.columns.length - 1);
     this.sel = e.shiftKey ? { ...this.sel, r2, c2 } : { r: r2, c: c2, r2, c2 };
     this.reveal(r2, c2);
-    this.render(true);
+    this.selectionChanged();
   }
   reveal(r, c) {
-    const top = r * ROW_H; const st = this.scroller.scrollTop; const hh = this.scroller.clientHeight - ROW_H - 2;
-    if (top < st) this.scroller.scrollTop = top;
-    else if (top > st + hh - ROW_H) this.scroller.scrollTop = top - hh + ROW_H;
-    let x = 52; for (let i = 0; i < c; i++) x += this.widths[i];
-    const sl = this.scroller.scrollLeft; const w = this.scroller.clientWidth;
-    if (x - 52 < sl) this.scroller.scrollLeft = x - 52;
-    else if (x + this.widths[c] > sl + w) this.scroller.scrollLeft = x + this.widths[c] - w;
+    const s = this.scroller;
+    const top = r * ROW_H; const hh = s.clientHeight - ROW_H - 2;
+    if (top < s.scrollTop) s.scrollTop = top;
+    else if (top > s.scrollTop + hh - ROW_H) s.scrollTop = top - hh + ROW_H;
+    if (this.x[c] - RN_W < s.scrollLeft) s.scrollLeft = this.x[c] - RN_W;
+    else if (this.x[c + 1] > s.scrollLeft + s.clientWidth) s.scrollLeft = this.x[c + 1] - s.clientWidth;
+  }
+
+  // ---------- find in the loaded rows ----------
+  openFind() {
+    if (this.findBar) { this.findIn.focus(); this.findIn.select(); return; }
+    this.findIn = h('input', { class: 'input sm', placeholder: 'Find in these rows', spellcheck: false, value: this.q || '' });
+    this.findN = h('span', { class: 'muted g-find-n' });
+    let t;
+    this.findIn.addEventListener('input', () => { clearTimeout(t); t = setTimeout(() => this.find(this.findIn.value), 120); });
+    this.findIn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); this.nextHit(e.shiftKey ? -1 : 1); }
+      if (e.key === 'Escape') { e.stopPropagation(); this.closeFind(); }
+    });
+    this.findBar = h('div', { class: 'g-find' }, icon('search'), this.findIn, this.findN,
+      h('button', { class: 'icon-btn', title: 'Previous (⇧↵)', onclick: () => this.nextHit(-1) }, icon('sortAsc')), h('button', { class: 'icon-btn', title: 'Next (↵)', onclick: () => this.nextHit(1) }, icon('sortDesc')),
+      h('button', { class: 'icon-btn', title: 'Close (Esc)', onclick: () => this.closeFind() }, icon('x')));
+    this.el.append(this.findBar);
+    this.findIn.focus(); this.findIn.select();
+    if (this.q) this.find(this.q);
+  }
+  closeFind() { this.findBar?.remove(); this.findBar = this.hits = this.hit = null; this.q = ''; this.render(true); this.el.focus({ preventScroll: true }); }
+  find(text, quiet) {
+    this.q = text;
+    const q = text.toLowerCase();
+    const list = [];
+    if (q) {
+      out: for (let r = 0; r < this.view.length; r++) {
+        const row = this.current(this.view[r]);
+        for (let c = 0; c < row.length; c++) { const s = display(row[c]); if (s !== null && s.toLowerCase().includes(q)) { list.push(r * 16384 + c); if (list.length >= 20000) break out; } }
+      }
+    }
+    this.hitList = list;
+    this.hits = q ? new Set(list) : null;
+    if (quiet) { if (!this.hits?.has(this.hit)) this.hit = null; } else {
+      const from = this.sel ? this.sel.r * 16384 + this.sel.c : 0;
+      this.hit = list.find((x) => x >= from) ?? list[0] ?? null;
+      if (this.hit != null) this.goHit();
+    }
+    this.drawFind(); this.render(true);
+  }
+  drawFind() { if (this.findBar) this.findN.textContent = !this.q ? '' : this.hitList.length ? `${fmtNum(this.hitList.indexOf(this.hit) + 1)} of ${fmtNum(this.hitList.length)}${this.hitList.length >= 20000 ? '+' : ''}` : 'Not found'; }
+  goHit() { const r = Math.floor(this.hit / 16384); const c = this.hit % 16384; this.sel = { r, c, r2: r, c2: c }; this.reveal(r, c); this.selectionChanged(); }
+  nextHit(d) {
+    if (!this.hitList?.length) return;
+    const i = this.hitList.indexOf(this.hit);
+    this.hit = this.hitList[(i + d + this.hitList.length) % this.hitList.length];
+    this.goHit(); this.drawFind();
   }
 
   // ---------- selection, copy, menus ----------
@@ -369,14 +552,15 @@ export class Grid {
   cellMenu(e) {
     const p = this.cellAt(e);
     if (!p) return;
-    if (!this.sel || !inSel(this.sel, p.r, Math.max(0, p.c))) { this.sel = { r: p.r, c: Math.max(0, p.c), r2: p.r, c2: p.c < 0 ? this.columns.length - 1 : p.c }; this.render(true); }
+    if (!this.sel || !inSel(this.sel, p.r, Math.max(0, p.c))) { this.sel = { r: p.r, c: Math.max(0, p.c), r2: p.r, c2: p.c < 0 ? this.columns.length - 1 : p.c }; this.selectionChanged(); }
     const col = this.columns[Math.max(0, p.c)];
     const ri = this.view[p.r];
     const v = this.value(ri, Math.max(0, p.c));
     const vs = display(v);
     const n = norm(this.sel);
     const nRows = n.r2 - n.r + 1;
-    const editItems = this.edit ? [
+    const more = this.extraMenu?.(ri, Math.max(0, p.c)) || [];
+    const editItems = this.edit && !this.edit.why?.() ? [
       { label: 'Edit cell', icon: 'edit', kbd: '↵', onClick: () => this.startEdit(p.r, Math.max(0, p.c)) },
       { label: 'Set to NULL', kbd: '⌫', onClick: () => this.setSelected(null) },
       this.isChanged(n) ? { label: 'Revert changes', icon: 'undo', kbd: '⌘Z', onClick: () => this.revertSelection() } : null,
@@ -388,6 +572,7 @@ export class Grid {
     ] : [];
     const short = vs == null ? 'NULL' : vs.length > 24 ? vs.slice(0, 24) + '…' : vs;
     contextMenu(e, [
+      ...more, more.length ? '-' : null,
       ...editItems,
       { label: 'Copy', icon: 'copy', kbd: '⌘C', onClick: () => this.copySelection('tsv') },
       { label: 'Copy with headers', onClick: () => this.copySelection('tsvh') },
@@ -406,7 +591,29 @@ export class Grid {
   toggleRecord(force) {
     this.recordOpen = force ?? !this.recordOpen;
     this.el.classList.toggle('with-record', this.recordOpen);
-    if (this.recordOpen) this.renderRecord();
+    this.refreshRecord(true);
+  }
+  /** Redraw the record panel when it shows another row now (or its values changed). */
+  refreshRecord(force) {
+    if (!this.recordOpen) return;
+    const ri = this.sel ? this.view[this.sel.r2 ?? this.sel.r] : null;
+    if (!force && ri === this.recRow && this.sel?.c === this.recCol) return;
+    if (!force && ri === this.recRow) { // same row, another column: move the mark only
+      this.recCol = this.sel.c;
+      const rows = this.record.querySelectorAll('.rec-row');
+      rows.forEach((x, i) => x.classList.toggle('cur', i === this.sel.c));
+      rows[this.sel.c]?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    this.recRow = ri; this.recCol = this.sel?.c;
+    // keep the scroll position, and the field being typed in, across redraws
+    const top = this.record.querySelector('.rec-list')?.scrollTop || 0;
+    const at = this.focusField ?? [...this.record.querySelectorAll('.rec-row')].findIndex((x) => x.contains(document.activeElement));
+    this.focusField = null;
+    this.renderRecord();
+    const list = this.record.querySelector('.rec-list');
+    if (list) list.scrollTop = top;
+    if (at >= 0) this.record.querySelectorAll('.rec-row')[at]?.querySelector('.rec-in')?.focus();
   }
   renderRecord() {
     clear(this.record);
@@ -447,10 +654,12 @@ export class Grid {
           if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); valEl.blur(); }
           if (e.key === 'Escape') { valEl.value = v == null ? '' : start; valEl.blur(); }
         });
-        valEl.addEventListener('blur', commit);
+        // Tab to the next field: saving this one redraws the panel, so remember where the focus was going
+        valEl.addEventListener('blur', (e) => { const to = [...this.record.querySelectorAll('.rec-row')].findIndex((x) => x.contains(e.relatedTarget)); if (to >= 0) this.focusField = to; commit(); this.focusField = null; });
       } else valEl = h('div', { class: 'rec-v' + (v === null ? ' null' : '') + (pretty ? ' json' : ''), ondblclick: () => copy(text ?? '') }, v === null ? 'NULL' : v === undefined && this.added.has(ri) ? 'default' : pretty || text);
       list.append(h('div', { class: 'rec-row' + (i === this.sel.c ? ' cur' : '') + (changed ? ' edited' : '') },
-        h('div', { class: 'rec-k' }, icon(typeIcon(c.type), 'g-tic'), h('span', {}, c.name), changed ? h('button', { class: 'rec-act', title: 'Undo this change', onclick: () => this.revertCell(ri, i) }, icon('undo')) : null,
+        h('div', { class: 'rec-k' }, icon(typeIcon(c.type), 'g-tic'), h('span', {}, c.name),
+          this.onFollow && this.links.has(c.name) && v != null ? h('button', { class: 'rec-act show', title: `Open this row in ${this.links.get(c.name).ref_table}`, onclick: () => this.onFollow(this.links.get(c.name), ri) }, icon('external')) : null, changed ? h('button', { class: 'rec-act', title: 'Undo this change', onclick: () => this.revertCell(ri, i) }, icon('undo')) : null,
           canEdit && !colWhy && v !== null ? h('button', { class: 'rec-act', title: 'Set to NULL', onclick: () => this.setCell(ri, i, null) }, 'NULL') : null,
           h('span', { class: 'muted rec-t' }, c.type || '')),
         valEl));
@@ -468,20 +677,43 @@ export class Grid {
     return { updated, added: this.added.size, deleted: [...this.deleted].filter((ri) => !this.added.has(ri)).length };
   }
   isChanged(n) { for (let r = n.r; r <= n.r2; r++) { const ri = this.view[r]; if (this.changes.has(ri) || this.deleted.has(ri) || this.added.has(ri)) return true; } return false; }
-  changed() { this.render(true); this.edit?.onChange?.(); }
+  changed() { this.render(true); this.refreshRecord(true); this.selected_(); this.edit?.onChange?.(); }
   same(a, b) { return (a === null) === (b === null) && (a === undefined) === (b === undefined) && display(a) === display(b); }
-  setCell(ri, c, v) {
+  /** Record a new value without redrawing. */
+  put(ri, c, v) {
     if (this.deleted.has(ri)) return;
-    const orig = this.rows[ri][c];
     let m = this.changes.get(ri);
-    if (!this.added.has(ri) && this.same(v, orig)) { m?.delete(c); if (m && !m.size) this.changes.delete(ri); }
+    if (!this.added.has(ri) && this.same(v, this.rows[ri][c])) { m?.delete(c); if (m && !m.size) this.changes.delete(ri); }
     else { if (!m) this.changes.set(ri, (m = new Map())); m.set(c, v); }
-    this.changed();
   }
+  setCell(ri, c, v) { this.put(ri, c, v); this.changed(); }
   setSelected(v) {
     if (!this.sel || this.blocked()) return;
     const n = norm(this.sel);
-    for (let r = n.r; r <= n.r2; r++) for (let c = n.c; c <= n.c2; c++) { const ri = this.view[r]; if (!this.edit.colWhy?.(c, ri)) this.setCell(ri, c, v); }
+    for (let c = n.c; c <= n.c2; c++) for (let r = n.r; r <= n.r2; r++) { const ri = this.view[r]; if (!this.edit.colWhy?.(c, ri)) this.put(ri, c, v); }
+    this.changed();
+  }
+  /** Paste cells copied from a spreadsheet (or another grid) over the selection; rows past the end are added. */
+  paste(e) {
+    if (e.target !== this.el || !this.edit || !this.sel) return;
+    const text = e.clipboardData.getData('text/plain');
+    if (!text) return;
+    e.preventDefault();
+    if (this.blocked()) return;
+    const data = text.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n').map((l) => l.split('\t'));
+    const n = norm(this.sel);
+    if (data.length === 1 && data[0].length === 1) { this.setSelected(data[0][0]); return; } // one value fills the selection
+    if (data.length * data[0].length > 50000) { toast('That is a lot of cells. Use Import (⇧⌘I) for files.', 'info', 4000); return; }
+    let skipped = 0;
+    data.forEach((cells, i) => {
+      let r = n.r + i;
+      if (r >= this.view.length) { this.rows.push(this.columns.map(() => undefined)); const ri = this.rows.length - 1; this.added.add(ri); this.view.push(ri); r = this.view.length - 1; }
+      const ri = this.view[r];
+      cells.forEach((v, k) => { const c = n.c + k; if (c >= this.columns.length) return; if (this.edit.colWhy?.(c, ri)) skipped++; else this.put(ri, c, v === 'NULL' ? null : v); });
+    });
+    this.sel = { r: n.r, c: n.c, r2: n.r + data.length - 1, c2: Math.min(this.columns.length - 1, n.c + data[0].length - 1) };
+    this.changed();
+    toast(`Pasted ${fmtNum(data.length)} × ${data[0].length}${skipped ? ` · ${fmtNum(skipped)} cells are read-only` : ''}. Save (⌘S) to keep it.`, 'ok', 2600);
   }
   revertCell(ri, c) { const m = this.changes.get(ri); m?.delete(c); if (m && !m.size) this.changes.delete(ri); this.changed(); }
   revertSelection() {
@@ -566,17 +798,16 @@ export class Grid {
     const multi = start.length > 80 || start.includes('\n');
     const el = h(multi ? 'textarea' : 'input', { class: 'g-editor' + (multi ? ' multi' : ''), spellcheck: false, placeholder: cur === null ? 'NULL' : cur === undefined ? 'default' : '' });
     el.value = init;
-    let x = 52; for (let i = 0; i < c; i++) x += this.widths[i];
-    Object.assign(el.style, { left: x + 'px', top: this.head.offsetHeight + r * ROW_H + 'px', width: Math.max(this.widths[c], multi ? 360 : 120) + 'px' });
+    Object.assign(el.style, { left: this.x[c] + 'px', top: this.head.offsetHeight + r * ROW_H + 'px', width: Math.max(this.widths[c], multi ? 360 : 120) + 'px' });
     this.editing = { r, c, ri, el, start, cur };
     el.addEventListener('keydown', (e) => {
       e.stopPropagation();
       if (e.key === 'Escape') { e.preventDefault(); this.cancelEdit(); }
-      else if (e.key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); this.commitEdit(); if (r < this.view.length - 1 && !(e.metaKey || e.ctrlKey)) { this.sel = { r: r + 1, c, r2: r + 1, c2: c }; this.reveal(r + 1, c); this.render(true); } }
+      else if (e.key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); this.commitEdit(); if (r < this.view.length - 1 && !(e.metaKey || e.ctrlKey)) { this.sel = { r: r + 1, c, r2: r + 1, c2: c }; this.reveal(r + 1, c); this.selectionChanged(); } }
       else if (e.key === 'Tab') {
         e.preventDefault(); this.commitEdit();
         const nc = c + (e.shiftKey ? -1 : 1);
-        if (nc >= 0 && nc < this.columns.length) { this.sel = { r, c: nc, r2: r, c2: nc }; this.reveal(r, nc); this.render(true); this.startEdit(r, nc); }
+        if (nc >= 0 && nc < this.columns.length) { this.sel = { r, c: nc, r2: r, c2: nc }; this.reveal(r, nc); this.selectionChanged(); this.startEdit(r, nc); }
       } else if ((e.metaKey || e.ctrlKey) && e.key === 's') { e.preventDefault(); this.commitEdit(); this.edit.onSave?.(); }
     });
     el.addEventListener('blur', () => this.commitEdit(false));
@@ -614,14 +845,23 @@ export class Grid {
 function norm(s) { return { r: Math.min(s.r, s.r2), r2: Math.max(s.r, s.r2), c: Math.min(s.c, s.c2), c2: Math.max(s.c, s.c2) }; }
 function inSel(s, r, c) { const n = norm(s); return r >= n.r && r <= n.r2 && c >= n.c && c <= n.c2; }
 const key = (v) => (v === null ? '\u0000null' : typeof v === 'object' ? JSON.stringify(v) : String(v));
-function cmp(a, b) {
-  if (a === b) return 0;
-  if (a == null) return -1;
-  if (b == null) return 1;
-  const na = typeof a === 'number' ? a : Number(a); const nb = typeof b === 'number' ? b : Number(b);
-  if (!isNaN(na) && !isNaN(nb) && String(a).trim() !== '' && String(b).trim() !== '') return na - nb;
-  return String(a).localeCompare(String(b), undefined, { numeric: true });
+const COLL = new Intl.Collator(undefined, { numeric: true });
+/** A value ready for comparing: null, a number, or text. */
+function sortKey(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'number') return v;
+  const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+  const n = s.trim() === '' ? NaN : Number(s);
+  return Number.isNaN(n) ? s : n;
 }
+function cmpKeys(a, b) {
+  if (a === b) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  return COLL.compare(a, b);
+}
+const cmp = (a, b) => cmpKeys(sortKey(a), sortKey(b));
 function matchLocal(v, f) {
   const s = v === null || v === undefined ? null : typeof v === 'object' ? JSON.stringify(v) : String(v);
   const x = f.values?.[0];

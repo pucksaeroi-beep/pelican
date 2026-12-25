@@ -1,7 +1,7 @@
 {
   "name": "pelican",
   "productName": "Pelican",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "A fast, modern database client for macOS — PostgreSQL, MySQL, SQLite, MongoDB and DB2, with dumps and a permissioned MCP server",
   "main": "electron/main.cjs",
   "type": "module",
@@ -64,6 +64,7 @@
     "codemirror": "^6.0.2",
     "electron": "^39.8.10",
     "electron-builder": "^25.1.8",
+    "sql-formatter": "^15.10.1",
     "vite": "^6.4.6"
   },
   "dependencies": {

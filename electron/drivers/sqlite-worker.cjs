@@ -6,8 +6,13 @@ process.on('warning', () => {});
 const { DatabaseSync } = require('node:sqlite');
 
 const db = new DatabaseSync(workerData.file, { readOnly: !!workerData.readOnly, open: true });
+// a larger page cache and memory-mapped reads: big files scan noticeably faster, memory is only used when needed
+for (const p of ['cache_size = -32768', 'mmap_size = 268435456']) try { db.exec(`PRAGMA ${p}`); } catch { /* defaults are fine */ }
 let ro = null; // a second, read-only handle for MCP reads
-const roDb = () => (workerData.file === ':memory:' ? db : (ro ||= new DatabaseSync(workerData.file, { readOnly: true })));
+const roDb = () => (workerData.file === ':memory:' || workerData.readOnly ? db : (ro ||= new DatabaseSync(workerData.file, { readOnly: true })));
+let last = null; // the statement of the previous 'run': imports repeat the same INSERT many times
+
+const colsOf = (cols) => cols.map((c) => ({ name: c.name, type: (c.type || '').toLowerCase(), src: c.table ? { schema: c.database, table: c.table, column: c.column } : undefined }));
 
 const ops = {
   query({ sql, params = [], maxRows = 1000, readOnly }) {
@@ -25,9 +30,10 @@ const ops = {
       if (rows.length >= maxRows) { truncated = true; break; }
       rows.push(r);
     }
-    return { columns: cols.map((c) => ({ name: c.name, type: (c.type || '').toLowerCase(), table: c.table || undefined })), rows, affected: null, truncated };
+    return { columns: colsOf(cols), rows, affected: null, truncated };
   },
-  exec({ sql }) { db.exec(sql); return true; },
+  exec({ sql }) { last = null; db.exec(sql); return true; },
+  run({ sql, params }) { if (last?.sql !== sql) last = { sql, st: db.prepare(sql) }; return Number(last.st.run(...params).changes); },
   tx({ stmts }) {
     db.exec('BEGIN');
     try {
@@ -61,7 +67,7 @@ const ops = {
     }
     return out;
   },
-  close() { db.close(); ro?.close(); return true; },
+  close() { last = null; db.close(); ro?.close(); return true; },
 };
 
 // dumps: post rows in chunks and wait for the main thread to ask for the next one (back-pressure)
@@ -70,8 +76,9 @@ function streamNext(id) {
   const it = streams.get(id);
   if (!it) return;
   const rows = [];
-  for (let i = 0; i < it.batch; i++) { const n = it.iter.next(); if (n.done) { streams.delete(id); break; } rows.push(n.value); }
-  parentPort.postMessage({ id, chunk: rows, done: !streams.has(id) });
+  try { for (let i = 0; i < it.batch; i++) { const n = it.iter.next(); if (n.done) { streams.delete(id); break; } rows.push(n.value); } }
+  catch (e) { streams.delete(id); parentPort.postMessage({ id, error: e.message }); return; }
+  parentPort.postMessage({ id, chunk: rows, fields: it.fields, done: !streams.has(id) });
 }
 
 parentPort.on('message', ({ id, op, args }) => {
@@ -79,13 +86,13 @@ parentPort.on('message', ({ id, op, args }) => {
     try {
       const st = db.prepare(args.sql);
       st.setReturnArrays(true);
-      streams.set(id, { iter: st.iterate(), batch: args.batch || 2000 });
+      streams.set(id, { iter: st.iterate(...(args.params || [])), fields: colsOf(st.columns()), batch: args.batch || 2000 });
       streamNext(id);
     } catch (e) { parentPort.postMessage({ id, error: e.message }); }
     return;
   }
   if (op === 'next') { streamNext(args.stream); return; }
-  if (op === 'endStream') { streams.delete(args.stream); return; }
+  if (op === 'endStream') { streams.get(args.stream)?.iter.return?.(); streams.delete(args.stream); return; }
   try {
     const result = ops[op](args || {});
     parentPort.postMessage({ id, result });

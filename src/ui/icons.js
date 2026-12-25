@@ -67,6 +67,12 @@ export const ICONS = {
   undo: s('<path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>'),
   save: s('<path d="M5 3h11l3 3v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2z"/><path d="M8 3v5h7V3M8 21v-7h8v7"/>'),
   transfer: s('<path d="M4 8h13l-3-3M20 16H7l3 3"/>'),
+  star: s('<path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1.1 5.9L12 16.8l-5.3 2.9 1.1-5.9L3.5 9.7l5.9-.8z"/>'),
+  send: s('<path d="M12 20V5M5.5 11.5 12 5l6.5 6.5"/>'),
+  export: s('<path d="M12 3v11M8 7l4-4 4 4"/><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/>'),
+  compare: s('<rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/><path d="M5.5 9h2M5.5 13h2M16.5 9h2M16.5 15h2"/>'),
+  pulse: s('<path d="M3 12h4l2.5-7 5 14 2.5-7h4"/>'),
+  chart: s('<path d="M4 4v16h16"/><path d="M8 16v-4M12.5 16V8M17 16v-6"/>'),
   scan: s('<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 12h10"/>'),
 };
 

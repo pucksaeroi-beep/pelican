@@ -45,6 +45,7 @@ function buildSelect(o) {
   const params = [];
   let sql = `SELECT * FROM ${qualified(schema, table, dialect)}` + whereClause(o, params);
   if (order.length) sql += ' ORDER BY ' + order.map((s) => `${quoteIdent(s.col, dialect)} ${s.dir === 'desc' ? 'DESC' : 'ASC'}`).join(', ');
+  if (limit === null) return { sql, params }; // everything (exports)
   if (dialect === 'db2') sql += (offset ? ` OFFSET ${offset | 0} ROWS` : '') + ` FETCH FIRST ${limit | 0} ROWS ONLY`;
   else sql += ` LIMIT ${limit | 0}` + (offset ? ` OFFSET ${offset | 0}` : '');
   return { sql, params };

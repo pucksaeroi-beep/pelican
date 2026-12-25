@@ -12,7 +12,7 @@ function flatten(n, depth = 0, out = [], last = [true]) {
   return out;
 }
 
-export function planView(res, { onRerun } = {}) {
+export function planView(res, { onRerun, onAsk } = {}) {
   const wrap = h('div', { class: 'plan' });
   if (res.kind === 'table') { // MariaDB / old MySQL classic EXPLAIN table
     const cols = Object.keys(res.table[0] || {});
@@ -71,6 +71,7 @@ export function planView(res, { onRerun } = {}) {
     props['Execution time'] ? h('span', {}, 'Execution ', h('b', {}, props['Execution time'])) : null,
     props['Docs examined'] != null ? h('span', {}, 'Docs examined ', h('b', {}, fmtNum(props['Docs examined']))) : null,
     h('span', { class: 'grow' }),
+    onAsk ? h('button', { class: 'btn sm', title: 'Let the agent read the plan and suggest what to change', onclick: onAsk }, icon('sparkles'), 'Explain with the agent') : null,
     !analyzed && onRerun ? h('button', { class: 'btn sm', onclick: () => onRerun(true) }, icon('play'), 'Analyze') : null,
     h('button', { class: 'btn sm', title: 'Copy the raw plan', onclick: () => copy(res.text || JSON.stringify(res.raw || res.plan, null, 2)) }, icon('copy'), 'Copy raw'));
   wrap.append(summary, h('div', { class: 'plan-split' }, list, detail));

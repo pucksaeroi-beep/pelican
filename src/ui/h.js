@@ -31,26 +31,33 @@ export function add(el, ...kids) {
   }
   return el;
 }
-/** Static SVG icon (trusted strings from icons.js only). */
+/** Static SVG icon (trusted strings from icons.js only). Parsed once per icon, then cloned. */
+const parsed = new Map();
 export function icon(name, cls = '') {
-  const s = document.createElement('span');
+  let t = parsed.get(name);
+  if (!t) { t = document.createElement('span'); t.innerHTML = ICONS[name] || ''; parsed.set(name, t); }
+  const s = t.cloneNode(true);
   s.className = 'ic ' + cls;
-  s.innerHTML = ICONS[name] || '';
   return s;
 }
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
-export const clear = (el) => { while (el.firstChild) el.firstChild.remove(); return el; };
+export const clear = (el) => { el.textContent = ''; return el; };
 export const uid = (p = '') => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 export const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
-export function fmtNum(n) { return n == null ? '' : Number(n).toLocaleString('en-US'); }
+const NF = new Intl.NumberFormat('en-US');
+export function fmtNum(n) { return n == null ? '' : NF.format(Number(n)); }
 export function fmtBytes(n) {
   if (n == null) return '';
   if (n < 1024) return n + ' B';
   if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
   if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
   return (n / 1073741824).toFixed(2) + ' GB';
+}
+/** Type names the way people say them: character varying(20) → varchar(20). */
+export function shortType(t) {
+  return String(t || '').replace(/^character varying/i, 'varchar').replace(/^character\b/i, 'char').replace(/^timestamp(\(\d\))? without time zone/i, 'timestamp$1').replace(/^timestamp(\(\d\))? with time zone/i, 'timestamptz$1').replace(/^time without time zone/i, 'time').replace(/^double precision/i, 'float8');
 }
 export function fmtMs(ms) { return ms == null ? '' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' s'; }
 export function ago(t) {

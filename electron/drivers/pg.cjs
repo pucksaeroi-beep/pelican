@@ -2,6 +2,7 @@
 const pg = require('pg');
 const Cursor = require('pg-cursor');
 const { cell, txMismatch } = require('./base.cjs');
+const { byTable } = require('./catalog.cjs');
 const { statementKind, quoteIdent, qualified } = require('../lib/sqltext.cjs');
 
 // Keep dates, times, int8 and numeric as the server's text: no time-zone shifts, no float rounding.
@@ -38,6 +39,7 @@ class PgDriver {
         ssl: c.ssl && c.ssl !== 'disable' ? { rejectUnauthorized: c.ssl === 'verify', ...(c.tunnel ? { servername: c.host } : {}) } : undefined,
       });
       p.on('error', () => {}); // idle client died; the next query reconnects
+      if (c.readOnly) p.on('connect', (client) => { client.query('SET default_transaction_read_only = on').catch(() => {}); });
       this.pools.set(db, p);
     }
     return p;
@@ -66,20 +68,50 @@ class PgDriver {
     return r.rows.map((x) => x.name).filter((n) => system || !SYSTEM.test(n));
   }
   async objects(db, schema) {
-    // A partitioned table holds no rows itself: its count and size are the sum over its leaf partitions.
+    // A partitioned table holds no rows itself: its count is the sum over its leaf partitions.
+    // Sizes come separately (sizes()), because measuring thousands of tables is slow.
     const r = await this.q(db, `
       select c.relname as name, c.relkind as kind,
              case when c.relkind = 'p' then (select sum(greatest(l.reltuples, 0))::bigint from ${TREE('c.oid')} t join pg_class l on l.oid = t.oid where l.relkind <> 'p')
                   else greatest(c.reltuples, -1)::bigint end as est,
-             case when c.relkind = 'p' then (select sum(pg_total_relation_size(t.oid))::bigint from ${TREE('c.oid')} t)
-                  when c.relkind in ('r','m') then pg_total_relation_size(c.oid) end as size,
              case when c.relkind = 'p' then pg_get_partkeydef(c.oid) end as partkey,
              case when c.relkind = 'p' then (select count(*) from pg_inherits i where i.inhparent = c.oid)::int end as parts,
              obj_description(c.oid, 'pg_class') as comment
       from pg_class c join pg_namespace n on n.oid = c.relnamespace
       where n.nspname = $1 and c.relkind in ('r','p','v','m','f') and not c.relispartition
       order by c.relname`, [schema]);
-    return r.rows.map((x) => ({ name: x.name, kind: x.kind === 'v' || x.kind === 'm' ? 'view' : 'table', sub: { r: 'table', p: 'partitioned', v: 'view', m: 'materialized view', f: 'foreign table' }[x.kind], rows: x.est != null && +x.est >= 0 ? +x.est : null, size: x.size != null ? +x.size : null, comment: x.comment, partitionKey: x.partkey || undefined, partitions: x.parts ?? undefined }));
+    return r.rows.map((x) => ({ name: x.name, kind: x.kind === 'v' || x.kind === 'm' ? 'view' : 'table', sub: { r: 'table', p: 'partitioned', v: 'view', m: 'materialized view', f: 'foreign table' }[x.kind], rows: x.est != null && +x.est >= 0 ? +x.est : null, size: null, comment: x.comment, partitionKey: x.partkey || undefined, partitions: x.parts ?? undefined }));
+  }
+  /** Bytes on disk per table (indexes and TOAST included; a partitioned table counts its partitions). */
+  async sizes(db, schema) {
+    const r = await this.q(db, `
+      select c.relname as name, case when c.relkind = 'p' then (select sum(pg_total_relation_size(t.oid))::bigint from ${TREE('c.oid')} t) else pg_total_relation_size(c.oid) end as size
+      from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relkind in ('r','p','m') and not c.relispartition`, [schema]);
+    return Object.fromEntries(r.rows.map((x) => [x.name, x.size != null ? +x.size : null]));
+  }
+  /** Every column of a schema in one query: { table: [[column, type, pk]] }. For completion, search and diagrams. */
+  async allColumns(db, schema) {
+    const r = await this.pool(db).query({ rowMode: 'array', values: [schema], text: `
+      select c.relname, a.attname, format_type(a.atttypid, a.atttypmod), coalesce(a.attnum = any(pk.conkey), false)
+      from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid
+      left join pg_constraint pk on pk.conrelid = c.oid and pk.contype = 'p'
+      where n.nspname = $1 and c.relkind in ('r','p','v','m','f') and not c.relispartition and a.attnum > 0 and not a.attisdropped
+      order by c.relname, a.attnum limit 300000` });
+    return byTable(r.rows);
+  }
+  /** Foreign keys with their columns: every key of a schema, or those from and to one table. */
+  async relations(db, schema, table) {
+    const cols = (rel, keys) => `(select array_agg(a.attname::text order by k.ord) from unnest(${keys}) with ordinality k(num, ord) join pg_attribute a on a.attrelid = ${rel} and a.attnum = k.num)`;
+    const r = await this.q(db, `
+      select con.conname as name, n.nspname as schema, t.relname as "table", ${cols('con.conrelid', 'con.conkey')} as columns,
+             fn.nspname as ref_schema, ft.relname as ref_table, ${cols('con.confrelid', 'con.confkey')} as ref_columns,
+             ${['del', 'upd'].map((k) => `case con.conf${k}type when 'c' then 'CASCADE' when 'r' then 'RESTRICT' when 'n' then 'SET NULL' when 'd' then 'SET DEFAULT' end as on_${k === 'del' ? 'delete' : 'update'}`).join(', ')}
+      from pg_constraint con join pg_class t on t.oid = con.conrelid join pg_namespace n on n.oid = t.relnamespace
+      join pg_class ft on ft.oid = con.confrelid join pg_namespace fn on fn.oid = ft.relnamespace
+      where con.contype = 'f' and not t.relispartition and not ft.relispartition
+        and ((n.nspname = $1 ${table ? 'and t.relname = $2' : ''}) or (fn.nspname = $1 ${table ? 'and ft.relname = $2' : ''}))
+      order by 2, 3, 1`, table ? [schema, table] : [schema]);
+    return r.rows;
   }
   /**
    * Partitioning of one table: its key and every partition below it (sub-partitions included, parents first),
@@ -240,23 +272,30 @@ class PgDriver {
   async client(db, session) {
     if (!session) return { client: await this.pool(db).connect(), done: (c, err) => c.release(err) };
     let s = this.sessions.get(session);
-    if (s && s.db !== (db || this.cfg.database)) { s.client.release(); this.sessions.delete(session); s = null; }
+    if (s && s.db !== (db || this.cfg.database)) { s.client.release(true); this.sessions.delete(session); s = null; }
     if (!s) { s = { client: await this.pool(db).connect(), db: db || this.cfg.database }; s.client.on('error', () => { this.sessions.delete(session); }); this.sessions.set(session, s); }
     return { client: s.client, done: () => {} };
   }
   endSession(session) { const s = this.sessions.get(session); if (s) { s.client.release(true); this.sessions.delete(session); } }
   /** Run statements in one transaction. A statement with `expect` must touch exactly that many rows. */
   async tx(db, stmts) {
+    return this.bulk(db, async (exec) => {
+      const out = [];
+      for (const st of stmts) {
+        const n = await exec(st.sql, st.params);
+        out.push(n);
+        if (st.expect != null && n !== st.expect) throw new Error(txMismatch(st, n));
+      }
+      return out;
+    });
+  }
+  /** A transaction that takes statements one by one (imports): fn(exec) → commit, or roll everything back. */
+  async bulk(db, fn) {
     const client = await this.pool(db).connect();
     let broken;
     try {
       await client.query('BEGIN');
-      const out = [];
-      for (const st of stmts) {
-        const r = await client.query(st.sql, st.params || []);
-        out.push(r.rowCount);
-        if (st.expect != null && r.rowCount !== st.expect) throw new Error(txMismatch(st, r.rowCount));
-      }
+      const out = await fn(async (sql, params) => (await client.query(sql, params || [])).rowCount);
       await client.query('COMMIT');
       return out;
     } catch (e) { await client.query('ROLLBACK').catch((x) => { broken = x; }); throw e; } finally { client.release(broken); }
@@ -264,62 +303,105 @@ class PgDriver {
 
   async query(db, sql, params = [], { maxRows = 1000, readOnly = false, session, runId, schema } = {}) {
     const { client, done } = await this.client(db, readOnly ? null : session);
-    if (runId) this.running.set(runId, { pid: client.processID, db });
-    let failed;
     const sess = !readOnly && session ? this.sessions.get(session) : null;
-    const tempPath = schema && !sess;
+    if (runId) this.running.set(runId, { pid: client.processID, db });
+    const path = schema && (!sess || sess.schema !== schema) ? `${quoteIdent(schema, 'pg')}, public` : null;
+    // Closing the cursor and undoing settings happens after the answer is returned: over a slow link
+    // that is one or two round trips the user does not wait for.
+    const tidy = [];
+    let failed;
     try {
-      if (schema && (tempPath || sess.schema !== schema)) {
-        await client.query(`SET search_path TO ${quoteIdent(schema, 'pg')}, public`);
-        if (sess) sess.schema = schema;
+      if (readOnly) {
+        await client.query(`BEGIN TRANSACTION READ ONLY${path ? `; SET LOCAL search_path TO ${path}` : ''}`);
+        tidy.push(() => client.query('ROLLBACK'));
+      } else if (path) {
+        await client.query(`SET search_path TO ${path}`);
+        if (sess) sess.schema = schema; else tidy.push(() => client.query('RESET search_path'));
       }
-      if (readOnly) await client.query('BEGIN TRANSACTION READ ONLY');
       if (statementKind(sql, 'pg') === 'read') {
         const cur = client.query(new Cursor(sql, params, { rowMode: 'array' }));
         const rows = await cur.read(maxRows + 1);
-        const fields = cur._result?.fields || [];
-        await cur.close();
+        tidy.unshift(() => cur.close());
         const truncated = rows.length > maxRows;
         if (truncated) rows.length = maxRows;
-        return this.shape(fields, rows, null, truncated, 'SELECT');
+        return this.shape(cur._result?.fields || [], rows, null, truncated, 'SELECT');
       }
+      if (sess && /^\s*(set|reset|discard)\b/i.test(sql)) sess.schema = null; // the search path may have changed
       const r = await client.query({ text: sql, values: params, rowMode: 'array' });
       const last = Array.isArray(r) ? r[r.length - 1] : r;
       const rows = last.rows || [];
       const truncated = rows.length > maxRows;
-      return this.shape(last.fields || [], truncated ? rows.slice(0, maxRows) : rows, last.fields?.length ? null : last.rowCount, truncated, last.command);
+      if (truncated) rows.length = maxRows;
+      return this.shape(last.fields || [], rows, last.fields?.length ? null : last.rowCount, truncated, last.command);
     } catch (e) { failed = e; throw e; }
     finally {
-      if (readOnly) await client.query('ROLLBACK').catch(() => {});
-      if (tempPath) await client.query('RESET search_path').catch(() => {});
       if (runId) this.running.delete(runId);
-      done(client, failed && !client._connected ? failed : undefined);
+      (async () => {
+        let broken;
+        try { for (const f of tidy) await f(); } catch (e) { broken = e; }
+        done(client, broken || (failed && !client._connected ? failed : undefined));
+      })();
     }
   }
   shape(fields, rows, affected, truncated, command) {
-    const typeName = (oid) => PG_TYPES[oid] || String(oid);
+    for (const r of rows) for (let i = 0; i < r.length; i++) r[i] = cell(r[i]);
     return {
-      columns: fields.map((f) => ({ name: f.name, type: typeName(f.dataTypeID), table: f.tableID || undefined })),
-      rows: rows.map((r) => r.map(cell)), affected, truncated, command,
+      columns: fields.map((f) => ({ name: f.name, type: PG_TYPES[f.dataTypeID] || String(f.dataTypeID), src: f.tableID ? { oid: f.tableID, att: f.columnID } : undefined })),
+      rows, affected, truncated, command,
     };
+  }
+  /** Which table and column each result column was read from (null for expressions). */
+  async describeSource(db, columns) {
+    const oids = [...new Set(columns.map((c) => c.src?.oid).filter(Boolean))];
+    if (!oids.length) return columns.map(() => null);
+    const r = await this.q(db, `
+      select c.oid::int8 as oid, n.nspname as schema, c.relname as "table", c.relkind as kind, a.attnum as att, a.attname as "column"
+      from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 where c.oid = any($1::oid[])`, [oids]);
+    const by = new Map(r.rows.map((x) => [`${x.oid}.${x.att}`, { schema: x.schema, table: x.table, column: x.column, kind: x.kind === 'v' || x.kind === 'm' ? 'view' : 'table' }]));
+    return columns.map((c) => (c.src ? by.get(`${c.src.oid}.${c.src.att}`) || null : null));
   }
   async cancel(runId) {
     const r = this.running.get(runId);
     if (r) await this.q(r.db, 'select pg_cancel_backend($1)', [r.pid]).catch(() => {});
   }
 
-  /** Stream raw rows for a dump: every value in PostgreSQL's own text form, so it round-trips exactly. */
-  async *stream(db, sql, batch = 2000) {
+  /** Stream raw rows for a dump or export: every value in PostgreSQL's own text form, so it round-trips exactly. */
+  async *stream(db, sql, batch = 2000, { params = [], schema } = {}) {
     const client = await this.pool(db).connect();
+    let clean = false;
     try {
-      const cur = client.query(new Cursor(sql, [], { rowMode: 'array', types: { getTypeParser: () => (v) => v } }));
+      if (schema) await client.query(`SET search_path TO ${quoteIdent(schema, 'pg')}, public`);
+      const cur = client.query(new Cursor(sql, params, { rowMode: 'array', types: { getTypeParser: () => (v) => v } }));
       for (;;) {
         const rows = await cur.read(batch);
-        if (!rows.length) break;
-        yield { rows, fields: cur._result?.fields || [] };
+        const fields = cur._result?.fields || [];
+        if (!rows.length) { if (fields.length) yield { rows, fields }; break; }
+        yield { rows, fields };
       }
       await cur.close();
-    } finally { client.release(); }
+      if (schema) await client.query('RESET search_path');
+      clean = true;
+    } finally { client.release(!clean); } // stopped half-way: the cursor is still open, so drop the connection
+  }
+  /** How to write each streamed column in a file: 'num' | 'bool' | 'json' | 'bin' | 'text'. */
+  fieldKinds(fields) {
+    return fields.map((f) => ({ 16: 'bool', 17: 'bin', 20: 'num', 21: 'num', 23: 'num', 26: 'num', 700: 'num', 701: 'num', 1700: 'num', 114: 'json', 3802: 'json' }[f.dataTypeID] || 'text'));
+  }
+
+  // ---------- what the server is doing ----------
+  async activity(db) {
+    const r = await this.q(db, `
+      select pid as id, usename as "user", datname as db, application_name as app, coalesce(host(client_addr), 'local') as client, state,
+             case when wait_event is not null then wait_event_type || ': ' || wait_event end as wait,
+             pg_blocking_pids(pid) as blocked_by, extract(epoch from now() - xact_start)::float8 as tx_secs,
+             extract(epoch from now() - case when state = 'active' then query_start else state_change end)::float8 as secs, left(query, 5000) as query
+      from pg_stat_activity where pid <> pg_backend_pid() and backend_type = 'client backend'
+      order by state = 'active' desc, query_start nulls last`);
+    return r.rows.map((x) => ({ ...x, own: x.app === 'Pelican' }));
+  }
+  async kill(id, { end = false } = {}) {
+    const r = await this.q(null, `select ${end ? 'pg_terminate_backend' : 'pg_cancel_backend'}($1::int) as ok`, [id]);
+    if (!r.rows[0].ok) throw new Error('The server did not find that session (it may have ended).');
   }
 
   async explain(db, sql, { analyze = false, schema } = {}) {
